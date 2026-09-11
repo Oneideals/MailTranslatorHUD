@@ -6,12 +6,13 @@
 
 [![Platform](https://img.shields.io/badge/Platform-macOS%2014.0%2B-blue?logo=apple)](https://www.apple.com/macos/)
 [![Swift](https://img.shields.io/badge/Swift-6.0%20%2F%205.9-orange?logo=swift)](https://swift.org)
+[![Download DMG](https://img.shields.io/github/v/release/Oneideals/MailTranslatorHUD?color=blue&label=Download%20DMG&logo=apple)](https://github.com/Oneideals/MailTranslatorHUD/releases/latest)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Status](https://img.shields.io/badge/Status-Active-brightgreen.svg)]()
 
 *Native SwiftUI • Zero-Intrusion AppleScript • Magnetic Snapping HUD • AI Summaries & Drafts*
 
-[English](#english-overview) | [中文说明](#中文说明)
+[📥 快速下载安装包 (Releases)](https://github.com/Oneideals/MailTranslatorHUD/releases/latest) • [English](#english-overview) • [中文说明](#中文说明)
 
 </div>
 
@@ -47,26 +48,26 @@
 
 ---
 
-### 🚀 编译与安装
+### 📥 下载与安装
 
-#### 系统要求
-- macOS 14.0 (Sonoma) 或更高版本 (兼容 macOS 15+ Sequoia)
-- Xcode 15+ 或 Swift 5.9+ / Swift 6.0 命令行工具
+#### 方式 1：直接下载安装包（推荐）
+前往 [GitHub Releases 最新页面](https://github.com/Oneideals/MailTranslatorHUD/releases/latest)，下载：
+- **`MailTranslatorHUD-v1.0.0.dmg`**：双击挂载后，将 `MailTranslatorHUD.app` 拖入 `Applications` 应用程序文件夹即可使用。
+- **`MailTranslatorHUD-v1.0.0.zip`**：解压即用。
 
-#### 一键构建并生成 .app
-克隆本项目后，在终端执行构建脚本：
+> [!TIP]
+> 首次打开时，如遇 macOS 提示“无法打开，因为无法验证开发者”，请在终端执行一次以下命令移除隔离属性：
+> ```bash
+> xattr -cr /Applications/MailTranslatorHUD.app
+> ```
+
+#### 方式 2：从源码一键构建
 ```bash
 git clone https://github.com/Oneideals/MailTranslatorHUD.git
 cd MailTranslatorHUD
 ./Scripts/build_app.sh
-```
-构建脚本将自动以 Release 模式编译二进制、组装 macOS App Bundle 并完成本地代码签名。
-
-#### 启动应用
-```bash
 open MailTranslatorHUD.app
 ```
-*注：首次运行时，macOS 会弹出权限提示：“MailTranslatorHUD 想要控制‘邮件’”，点击“**允许**”即可。*
 
 ---
 
@@ -119,7 +120,8 @@ MailTranslatorHUD/
 ├── Resources/
 │   └── Info.plist                            # Bundle Identifier & LSUIElement=YES
 └── Scripts/
-    └── build_app.sh                          # One-Click Build & CodeSign Script
+    ├── build_app.sh                          # One-Click Build & CodeSign Script
+    └── package_release.sh                    # Release DMG & Zip Packaging Script
 ```
 
 ---

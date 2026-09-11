@@ -1,0 +1,134 @@
+import SwiftUI
+
+struct SettingsView: View {
+    @ObservedObject var settings: AppSettings
+    @Environment(\.dismiss) private var dismiss
+    @State private var testStatus: String? = nil
+    @State private var isTesting: Bool = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            // 标题
+            HStack {
+                Label("偏好设置", systemImage: "gearshape.fill")
+                    .font(.system(size: 15, weight: .bold))
+                Spacer()
+                Button("完成") {
+                    dismiss()
+                }
+                .keyboardShortcut(.defaultAction)
+            }
+
+            Divider()
+
+            Form {
+                Section("AI 翻译引擎配置") {
+                    Picker("服务提供商", selection: $settings.provider) {
+                        ForEach(TranslationProvider.allCases) { provider in
+                            Text(provider.rawValue).tag(provider)
+                        }
+                    }
+                    .onChange(of: settings.provider) { oldValue, newValue in
+                        settings.resetToDefaults(for: newValue)
+                    }
+
+                    if settings.provider != .mock {
+                        TextField("API 端点 (Base URL):", text: $settings.apiEndpoint)
+                            .textFieldStyle(.roundedBorder)
+
+                        SecureField("API Key:", text: $settings.apiKey)
+                            .textFieldStyle(.roundedBorder)
+
+                        TextField("模型名称 (Model):", text: $settings.modelName)
+                            .textFieldStyle(.roundedBorder)
+                    } else {
+                        Text("💡 演示模式内置模拟翻译与要点提取，无需任何网络请求或 API Key。")
+                            .font(.system(size: 11))
+                            .foregroundColor(.secondary)
+                    }
+                }
+
+                Section("默认目标语言") {
+                    Picker("译文语言:", selection: $settings.targetLanguage) {
+                        ForEach(TargetLanguage.allCases) { lang in
+                            Text(lang.displayName).tag(lang)
+                        }
+                    }
+                }
+
+                Section("窗口交互选项") {
+                    Toggle("自动贴边吸附至 Mail 窗口", isOn: $settings.autoSnapToMailWindow)
+                    Toggle("悬浮窗保持最前 (Always on Top)", isOn: $settings.keepWindowOnTop)
+                }
+
+                Section("快捷键") {
+                    HStack {
+                        Text("触发翻译:")
+                        Spacer()
+                        Text("⌥ + T (Option + T)")
+                            .font(.system(size: 11, design: .monospaced))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(RoundedRectangle(cornerRadius: 4).fill(Color.secondary.opacity(0.15)))
+                    }
+                }
+            }
+
+            if let testStatus = testStatus {
+                Text(testStatus)
+                    .font(.system(size: 11))
+                    .foregroundColor(testStatus.contains("成功") ? .green : .red)
+            }
+
+            HStack {
+                if settings.provider != .mock {
+                    Button(action: testConnection) {
+                        if isTesting {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Text("测试 API 连接")
+                        }
+                    }
+                    .disabled(isTesting || settings.apiKey.isEmpty)
+                }
+
+                Spacer()
+            }
+        }
+        .padding(18)
+        .frame(width: 440, height: 430)
+    }
+
+    private func testConnection() {
+        isTesting = true
+        testStatus = "正在测试连接..."
+        let config = settings.toConfig()
+        let targetLang = settings.targetLanguage
+
+        Task {
+            let dummyMessage = EmailMessage(
+                subject: "Test Subject",
+                sender: "test@example.com",
+                date: "Today",
+                rawContent: "Hello world, this is a test email message.",
+                paragraphs: [EmailParagraph(original: "Hello world, this is a test email message.")]
+            )
+            do {
+                _ = try await TranslationService.shared.translateEmail(
+                    message: dummyMessage,
+                    targetLang: targetLang,
+                    config: config
+                )
+                await MainActor.run {
+                    testStatus = "✅ 连接成功！API 返回正常"
+                    isTesting = false
+                }
+            } catch {
+                await MainActor.run {
+                    testStatus = "❌ 连接失败: \(error.localizedDescription)"
+                    isTesting = false
+                }
+            }
+        }
+    }
+}

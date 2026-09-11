@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key>
+    <string>MailTranslatorHUD</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.vibecoding.MailTranslatorHUD</string>
+    <key>CFBundleName</key>
+    <string>MailTranslatorHUD</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>1.0.0</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>MailTranslatorHUD 需要访问 Apple Mail 权限以读取正在查看的邮件并为您呈现双语对照。</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+</dict>
+</plist>

@@ -89,6 +89,7 @@ private struct ParagraphCardView: View {
                 Text(paragraph.original)
                     .font(.system(size: 12))
                     .foregroundColor(.secondary)
+                    .lineSpacing(2)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
 
@@ -96,52 +97,67 @@ private struct ParagraphCardView: View {
                     .padding(.vertical, 2)
             }
 
-            // 译文
-            HStack(alignment: .top) {
-                if let translated = paragraph.translated {
-                    Text(translated)
-                        .font(.system(size: 13, weight: .regular))
-                        .foregroundColor(.primary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .textSelection(.enabled)
-                } else if paragraph.isLoading {
-                    HStack(spacing: 6) {
-                        ProgressView()
-                            .controlSize(.small)
-                        Text("翻译中...")
-                            .font(.system(size: 12))
-                            .foregroundColor(.secondary)
-                    }
-                } else {
-                    Text(paragraph.original)
-                        .font(.system(size: 13))
-                        .foregroundColor(.primary)
-                        .textSelection(.enabled)
+            // 译文部分
+            if let translated = paragraph.translated {
+                Text(translated)
+                    .font(.system(size: 13, weight: .regular))
+                    .foregroundColor(.primary)
+                    .lineSpacing(3)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            } else if paragraph.isLoading {
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("翻译中...")
+                        .font(.system(size: 12))
+                        .foregroundColor(.secondary)
                 }
-
-                Spacer()
-
-                // 悬停复制单段
-                if isHovering || isCopied {
-                    Button(action: onCopy) {
-                        Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
-                            .font(.system(size: 10))
-                            .foregroundColor(isCopied ? .green : .secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .help("复制此段译文")
-                }
+            } else {
+                Text(paragraph.original)
+                    .font(.system(size: 13))
+                    .foregroundColor(.primary)
+                    .lineSpacing(3)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
             }
         }
-        .padding(10)
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: 8)
                 .fill(Color(NSColor.controlBackgroundColor).opacity(0.6))
         )
         .overlay(
             RoundedRectangle(cornerRadius: 8)
-                .stroke(Color.primary.opacity(0.06), lineWidth: 1)
+                .stroke(isHovering ? Color.accentColor.opacity(0.25) : Color.primary.opacity(0.06), lineWidth: 1)
         )
+        // 使用独立的右上角悬浮层 (Overlay)，不占用卡片文本水平流，彻底避免挤占文字导致换行抖动
+        .overlay(alignment: .topTrailing) {
+            Button(action: onCopy) {
+                HStack(spacing: 3) {
+                    Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
+                        .font(.system(size: 10))
+                    if isCopied {
+                        Text("已复制")
+                            .font(.system(size: 10))
+                    }
+                }
+                .foregroundColor(isCopied ? .green : .secondary)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 4)
+                .background(
+                    RoundedRectangle(cornerRadius: 5)
+                        .fill(Color(NSColor.windowBackgroundColor).opacity(0.92))
+                        .shadow(color: Color.black.opacity(0.12), radius: 2, x: 0, y: 1)
+                )
+            }
+            .buttonStyle(.plain)
+            .help("复制此段译文")
+            .padding(6)
+            .opacity((isHovering || isCopied) ? 1.0 : 0.0)
+            .animation(.easeInOut(duration: 0.12), value: isHovering || isCopied)
+        }
         .onHover { hovering in
             isHovering = hovering
         }

@@ -1,87 +1,129 @@
-# MailTranslatorHUD (邮件翻译悬浮助手)
+<div align="center">
 
-专为 **macOS 自带邮件应用（Apple Mail.app）** 打造的原生、轻量、沉浸式双语翻译与沟通辅助工具。
+# 📬 MailTranslatorHUD
 
-采用 **SwiftUI + AppleScript 自动化 + 磁吸贴边 HUD** 架构，无需侵入 Mail.app 进程，不改动原始邮件内容，完美适配 macOS Sonoma (14.0+) 与 macOS Sequoia (15.0+)。
+**macOS 原生轻量、沉浸式 Apple Mail 邮件双语贴边翻译与 AI 辅助沟通工具**
 
----
+[![Platform](https://img.shields.io/badge/Platform-macOS%2014.0%2B-blue?logo=apple)](https://www.apple.com/macos/)
+[![Swift](https://img.shields.io/badge/Swift-6.0%20%2F%205.9-orange?logo=swift)](https://swift.org)
+[![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![Status](https://img.shields.io/badge/Status-Active-brightgreen.svg)]()
 
-## ✨ 核心特性
+*Native SwiftUI • Zero-Intrusion AppleScript • Magnetic Snapping HUD • AI Summaries & Drafts*
 
-1. **一键提取与翻译 (⌥ + T / Option + T)**
-   - 在 Mail.app 中阅读任意邮件时，按下快捷键或点击菜单栏图标，自动提取邮件主题、发件人、日期与完整正文。
-2. **智能贴边磁吸 HUD (Magnetic Snapping)**
-   - 悬浮窗自动计算 Mail.app 窗口坐标与屏幕可用区域，无缝贴合在邮件窗口右侧（若屏幕空间不足则自动停靠左侧或自适应）。
-   - 采用 macOS 原生磨砂毛玻璃半透明材质（Material Blur），具备非抢焦点与窗口置顶特性。
-3. **三种呈现视图模式**
-   - **双语对照**：原文与译文逐段垂直排版对照，支持鼠标悬停一键复制单句译文；
-   - **仅看译文**：沉浸式阅读译文，支持一键复制整篇全文译文；
-   - **AI 摘要 & 快捷回复**：
-     - **一句话核心要旨**：快速掌握邮件主要目的与结论；
-     - **关键行动要点 (Action Items)**：自动提取截止时间与待办事项；
-     - **3 种预置语气回复草稿**（积极接受 / 委婉推迟 / 索取细节），不仅支持一键复制，还支持**直接在 Mail 中打开并自动填入回复草稿**。
-4. **多语言与灵活的模型支持**
-   - 支持简体中文、英语、日语、韩语、法语、德语、西班牙语等一键切换；
-   - 支持 **DeepSeek**（高性价比推荐）、**OpenAI (GPT-4o / GPT-4o-mini)**、任何兼容 OpenAI 的第三方模型 API；
-   - **内置离线演示模式 (Mock Engine)**：无需配置 API Key 即可快速体验全套流程。
+[English](#english-overview) | [中文说明](#中文说明)
+
+</div>
 
 ---
 
-## 🛠️ 项目结构
+## 中文说明
 
-```
-MailTranslatorHUD/
-├── Package.swift                    # Swift Package Manager 配置 (macOS v14+)
-├── Sources/MailTranslatorHUD/
-│   ├── MainApp.swift                # 应用入口 (@main)
-│   ├── App/
-│   │   └── AppDelegate.swift        # 状态栏图标 (NSStatusItem) 与全局快捷键监听
-│   ├── Models/
-│   │   ├── EmailMessage.swift       # 邮件、段落、回复建议与翻译状态数据模型
-│   │   └── AppSettings.swift        # 用户偏好设置模型 (@AppStorage / Sendable)
-│   ├── Services/
-│   │   ├── MailScriptService.swift  # AppleScript 提取邮件与调起回复的核心通信服务
-│   │   ├── TranslationService.swift # AI 翻译引擎协议与请求封装
-│   │   └── WindowPlacementService.swift # 智能贴边坐标计算算法
-│   ├── Window/
-│   │   └── HUDWindowManager.swift   # NSPanel 悬浮窗管理与生命周期控制
-│   └── Views/
-│       ├── HUDContentView.swift     # 核心悬浮面板主视图
-│       ├── EmailHeaderView.swift    # 顶部邮件头与操作栏
-│       ├── BilingualEmailView.swift # 逐段双语对照与译文渲染视图
-│       ├── SummaryAndReplyView.swift# 核心速览、行动要点与智能回复建议
-│       └── SettingsView.swift       # 偏好设置面板
-├── Resources/
-│   └── Info.plist                   # 权限声明与 LSUIElement=YES 纯后台配置
-└── Scripts/
-    └── build_app.sh                 # 一键 Release 编译并生成 .app 脚本
-```
+### 💡 为什么开发 MailTranslatorHUD？
+
+在 macOS 14 (Sonoma) 及更新的 macOS 15 (Sequoia) 中，苹果彻底废弃了传统的 Mail.bundle 插件注入机制；而官方新的 `MailKit` 框架严厉禁止在“阅读邮件（Message Viewer）”内部注入任何自定义 DOM/UI。
+
+**MailTranslatorHUD** 采用合法合规、极度优雅的架构方案：
+1. **零侵入通信**：基于 macOS 标准 Apple Events 自动化协议提取当前正在查看的邮件正文，无需关闭 SIP（系统完整性保护），不修改原始邮件内容；
+2. **磁吸贴边悬浮窗 (Magnetic Snapping HUD)**：智能计算 Mail.app 窗口坐标与屏幕可用区域，以原生磨砂毛玻璃材质无缝贴合吸附在邮件窗口右侧；
+3. **整封长邮件双语对照**：分段智能语义聚合，鼠标悬浮右上角浮层快速复制，彻底杜绝文字折行抖动（Zero Layout Shift）；
+4. **AI 核心速览与待办提炼**：一句话直击邮件主旨，自动提取截止日期与 Action Items；
+5. **智能回复草稿 + 原生回写**：生成 3 种不同语气的回复模板，点击「在 Mail 中回复」直接在 Mail.app 自动打开回复窗口并填入草稿！
 
 ---
 
-## 🚀 编译与运行
+### ✨ 核心特性
 
-### 1. 一键构建 App Bundle
-在终端运行：
+- ⚡️ **快捷呼出 (⌥ + T / Option + T)**：在 Mail 中点击任意邮件，一键自动提取并翻译。
+- 🧲 **智能贴边磁吸**：高度自适应贴合 Mail 窗口，随 Mail 窗口移动贴合，右侧空间不足自动智能停靠左侧。
+- 📑 **三种呈现视图**：
+  - **逐段双语对照**：原文与译文段落级排版，右上角 Overlay 复制按钮平滑淡入淡出；
+  - **仅看译文**：沉浸式阅读译文，支持一键复制整篇译文；
+  - **AI 摘要 & 快捷回复**：要旨提炼 + 待办清单 + 3 种语气一键调起回信。
+- 🌐 **灵活的多模型支持**：
+  - 支持 **DeepSeek**（高性价比推荐）、**OpenAI (GPT-4o / GPT-4o-mini)**、任何兼容 OpenAI 的自定义端点（支持深度推理/长文本模型）；
+  - 内置 **离线演示模式 (Mock Engine)**，无需 API Key 也能开箱体验完整闭环。
+- ⏱️ **长邮件与思考模型优化**：内置 180s 宽裕超时配置、实时耗时计数与段落聚合算法。
+
+---
+
+### 🚀 编译与安装
+
+#### 系统要求
+- macOS 14.0 (Sonoma) 或更高版本 (兼容 macOS 15+ Sequoia)
+- Xcode 15+ 或 Swift 5.9+ / Swift 6.0 命令行工具
+
+#### 一键构建并生成 .app
+克隆本项目后，在终端执行构建脚本：
 ```bash
+git clone https://github.com/Oneideals/MailTranslatorHUD.git
+cd MailTranslatorHUD
 ./Scripts/build_app.sh
 ```
-执行后将在项目根目录生成 `MailTranslatorHUD.app`。
+构建脚本将自动以 Release 模式编译二进制、组装 macOS App Bundle 并完成本地代码签名。
 
-### 2. 启动应用
-- 直接双击生成的 `MailTranslatorHUD.app`；
-- 或在终端执行：
-  ```bash
-  open MailTranslatorHUD.app
-  ```
-
-首次运行时，macOS 会弹出权限提示：“**MailTranslatorHUD 想要控制“邮件”**”，点击“**允许**”即可。
+#### 启动应用
+```bash
+open MailTranslatorHUD.app
+```
+*注：首次运行时，macOS 会弹出权限提示：“MailTranslatorHUD 想要控制‘邮件’”，点击“**允许**”即可。*
 
 ---
 
-## ⌨️ 快捷操作指引
+### ⌨️ 快捷操作
 
-- **⌥ + T (Option + T)**：触发翻译当前 Mail 中选中的邮件（并贴边弹出 HUD）；
-- **点击顶部状态栏图标**：快速切换显示/隐藏悬浮窗；
-- **右键状态栏图标**：打开主菜单（设置、关于、退出）；
-- **面板右上角 ⚙️**：打开偏好设置，配置自己的 DeepSeek / OpenAI API Key。
+- `⌥ + T` (Option + T)：抓取当前选中的邮件并贴边展开 HUD；
+- **点击顶部状态栏图标**：快速切换显示 / 隐藏悬浮面板；
+- **右键状态栏图标**：呼出主菜单（偏好设置、关于、退出）；
+- **悬浮窗右上角 ⚙️**：配置你的 DeepSeek / OpenAI API Key 或自定义接口。
+
+---
+
+## English Overview
+
+**MailTranslatorHUD** is a native macOS menu bar application tailored specifically for **Apple Mail.app**. It brings a seamless, floating bilingual translation interface and AI-powered summaries right beside your email window without hacking the system or disabling SIP.
+
+### Key Highlights
+- **100% Native & Sandboxed-Compliant**: Leverages Apple Events to fetch selected mail content. Completely compliant with macOS Sonoma (14.0+) and Sequoia (15.0+).
+- **Magnetic Snapping**: Calculates the precise window geometry of Mail.app and snaps to its right edge using a translucent blur material (`NSVisualEffectView`).
+- **Bilingual & Summary Views**: Paragraph-by-paragraph parallel translation, TL;DR summaries, key action items, and 3-tone reply suggestions.
+- **One-Click Mail Reply**: Generates email reply drafts and inserts them directly into a newly opened Mail.app reply composer with a single click.
+- **Flexible Engine Support**: Works with DeepSeek, OpenAI, or any OpenAI-compatible custom endpoints, with a built-in zero-config Mock Mode.
+
+---
+
+## 🏗️ 架构与项目结构
+
+```text
+MailTranslatorHUD/
+├── Package.swift                             # Swift Package Manager (macOS 14+)
+├── Sources/MailTranslatorHUD/
+│   ├── MainApp.swift                         # App Entry Point (@main)
+│   ├── App/
+│   │   └── AppDelegate.swift                 # Status Item & Global Shortcut Listeners
+│   ├── Models/
+│   │   ├── EmailMessage.swift                # Email, Paragraph & Status Data Models
+│   │   └── AppSettings.swift                 # Persistent Config Model (Strict Concurrency Safe)
+│   ├── Services/
+│   │   ├── MailScriptService.swift           # AppleScript IPC with Apple Mail.app
+│   │   ├── TranslationService.swift          # AI Translation & Prompt Pipeline
+│   │   └── WindowPlacementService.swift      # Magnetic Window Snapping Logic
+│   ├── Window/
+│   │   └── HUDWindowManager.swift            # NSPanel Lifecycle & Display Management
+│   └── Views/
+│       ├── HUDContentView.swift              # Main Container & State Coordinator
+│       ├── EmailHeaderView.swift             # Header, Target Language Picker & Controls
+│       ├── BilingualEmailView.swift          # Bilingual Paragraph View (Zero Layout Shift)
+│       ├── SummaryAndReplyView.swift         # AI Summaries & Quick Reply Generator
+│       └── SettingsView.swift                # Preference Panel (API Key & Endpoints)
+├── Resources/
+│   └── Info.plist                            # Bundle Identifier & LSUIElement=YES
+└── Scripts/
+    └── build_app.sh                          # One-Click Build & CodeSign Script
+```
+
+---
+
+## 📄 开源许可证
+
+本项目基于 [MIT 许可证](LICENSE) 开源。欢迎提交 Issue 与 Pull Request！

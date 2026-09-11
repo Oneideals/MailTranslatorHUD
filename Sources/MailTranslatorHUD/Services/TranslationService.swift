@@ -3,30 +3,52 @@ import Foundation
 public final class TranslationService: Sendable {
     public static let shared = TranslationService()
 
-    private init() {}
+    private let customSession: URLSession
 
-    /// 将纯文本智能拆分为段落列表
+    private init() {
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 180 // 提高单次请求超时到 3 分钟，兼容深度思考大模型
+        config.timeoutIntervalForResource = 300
+        self.customSession = URLSession(configuration: config)
+    }
+
+    /// 将纯文本智能清洗与合并，避免过度切碎段落
     public func splitIntoParagraphs(text: String) -> [EmailParagraph] {
         let lines = text.components(separatedBy: "\n")
-        var rawParagraphs: [String] = []
+        var rawChunks: [String] = []
         var currentChunk: [String] = []
 
         for line in lines {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.isEmpty {
+            // 过滤邮件常见无意义占位行
+            if trimmed.isEmpty || trimmed == "￼" || trimmed.lowercased() == "view in browser" {
                 if !currentChunk.isEmpty {
-                    rawParagraphs.append(currentChunk.joined(separator: "\n"))
+                    rawChunks.append(currentChunk.joined(separator: " "))
                     currentChunk.removeAll()
                 }
             } else {
-                currentChunk.append(line)
+                currentChunk.append(trimmed)
             }
         }
         if !currentChunk.isEmpty {
-            rawParagraphs.append(currentChunk.joined(separator: "\n"))
+            rawChunks.append(currentChunk.joined(separator: " "))
         }
 
-        let cleaned = rawParagraphs
+        // 智能语义聚合：若前一个 chunk 很短（如标题或小标），与后一个 chunk 合并
+        var merged: [String] = []
+        var i = 0
+        while i < rawChunks.count {
+            var item = rawChunks[i]
+            // 如果只有几个词的小标（例如 "Privacy Statement"），尝试拼接下一段
+            if item.count < 35 && i + 1 < rawChunks.count {
+                item = item + "\n" + rawChunks[i + 1]
+                i += 1
+            }
+            merged.append(item)
+            i += 1
+        }
+
+        let cleaned = merged
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
 
@@ -78,12 +100,12 @@ public final class TranslationService: Sendable {
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("Bearer \(config.apiKey)", forHTTPHeaderField: "Authorization")
-        request.timeoutInterval = 40
+        request.timeoutInterval = 180
 
         let systemPrompt = """
         你是一个最高级别的邮件翻译与沟通助手。
         你的任务是：将用户的外语邮件翻译为目标语言（\(targetLang.displayName)），并提供结构化摘要与智能回复建议。
-        必须且只能返回合法的 JSON，格式如下：
+        请直接输出严格合法的 JSON 对象，无需任何前缀、后缀或多余的冗长推导：
         {
           "summary": "简明扼要的一句话摘要（核心主题与结论）",
           "actionItems": ["待办要点1", "待办要点2"],
@@ -95,9 +117,9 @@ public final class TranslationService: Sendable {
           ]
         }
         注意：
-        1. translatedParagraphs 数组元素个数与输入的各段落一一对应；
-        2. 译文风格要求：保持商务/专业邮件语调，保留人名、日期、专有名词与术语的精准度；
-        3. 回复草稿请使用适合发送给原作者的语言（如果原邮件是英文，回复草稿以地道得体的英文书写，同时附带简短中文解释）。
+        1. translatedParagraphs 数组元素个数必须与输入的段落数组严格一一对应；
+        2. 保持商务、准确、流畅的邮件语调，人名、日期、专有名词准确无误；
+        3. 回复草稿请使用适合发送给原作者的语言（如原作为英语，则用专业地道英文并附带中文括号解释）。
         """
 
         let inputDict: [String: Any] = [
@@ -115,13 +137,13 @@ public final class TranslationService: Sendable {
                 ["role": "system", "content": systemPrompt],
                 ["role": "user", "content": userPromptString]
             ],
-            "temperature": 0.3,
+            "temperature": 0.2,
             "response_format": ["type": "json_object"]
         ]
 
         request.httpBody = try JSONSerialization.data(withJSONObject: bodyPayload)
 
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await customSession.data(for: request)
         guard let httpResponse = response as? HTTPURLResponse else {
             throw URLError(.badServerResponse)
         }
@@ -134,7 +156,7 @@ public final class TranslationService: Sendable {
         struct ChatCompletionResponse: Decodable {
             struct Choice: Decodable {
                 struct Message: Decodable {
-                    let content: String
+                    let content: String?
                 }
                 let message: Message
             }
@@ -142,7 +164,7 @@ public final class TranslationService: Sendable {
         }
 
         let decoded = try JSONDecoder().decode(ChatCompletionResponse.self, from: data)
-        guard let contentString = decoded.choices.first?.message.content else {
+        guard let contentString = decoded.choices.first?.message.content, !contentString.isEmpty else {
             throw NSError(domain: "TranslationService", code: -1, userInfo: [NSLocalizedDescriptionKey: "AI 未返回有效内容"])
         }
 

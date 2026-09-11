@@ -84,7 +84,7 @@ public struct HUDContentView: View {
         .onAppear {
             triggerTranslation()
         }
-        .onChange(of: settings.targetLanguage) { oldValue, newValue in
+        .onChange(of: settings.targetLanguage) { _, _ in
             if email != nil {
                 retranslateCurrentMail()
             }
@@ -130,18 +130,19 @@ public struct HUDContentView: View {
             do {
                 let rawData = try MailScriptService.shared.fetchSelectedMail()
 
-                await MainActor.run {
-                    self.status = .translating(progress: 0.1)
-                }
-
                 let paragraphs = TranslationService.shared.splitIntoParagraphs(text: rawData.content)
-                let newEmail = EmailMessage(
+                var newEmail = EmailMessage(
                     subject: rawData.subject,
                     sender: rawData.sender,
                     date: rawData.date,
                     rawContent: rawData.content,
                     paragraphs: paragraphs
                 )
+
+                await MainActor.run {
+                    self.email = newEmail
+                    self.status = .translating(progress: 0.1)
+                }
 
                 let result = try await TranslationService.shared.translateEmail(
                     message: newEmail,
@@ -187,7 +188,7 @@ public struct HUDContentView: View {
     }
 }
 
-// MARK: - 辅助子视图 (空状态、加载、错误、磨砂背景)
+// MARK: - 辅助子视图
 private struct EmptyStateView: View {
     let onTrigger: () -> Void
 
@@ -222,17 +223,37 @@ private struct EmptyStateView: View {
 
 private struct LoadingStateView: View {
     let status: TranslationStatus
+    @State private var elapsedSeconds: Int = 0
+    @State private var timer: Timer? = nil
 
     var body: some View {
         VStack(spacing: 14) {
             ProgressView()
                 .scaleEffect(1.2)
 
-            Text(status.message)
-                .font(.system(size: 13, weight: .medium))
-                .foregroundColor(.secondary)
+            VStack(spacing: 4) {
+                Text(status.message)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundColor(.primary)
+
+                if elapsedSeconds > 2 {
+                    Text("已耗时 \(elapsedSeconds) 秒\(elapsedSeconds > 15 ? " · AI 正在进行深度推理与翻译..." : "")")
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                }
+            }
         }
         .padding()
+        .onAppear {
+            elapsedSeconds = 0
+            timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { _ in
+                elapsedSeconds += 1
+            }
+        }
+        .onDisappear {
+            timer?.invalidate()
+            timer = nil
+        }
     }
 }
 
@@ -258,10 +279,10 @@ private struct ErrorStateView: View {
             Button(action: onRetry) {
                 HStack(spacing: 4) {
                     Image(systemName: "arrow.clockwise")
-                    Text("重试")
+                    Text("重试 (Retry)")
                 }
             }
-            .buttonStyle(.bordered)
+            .buttonStyle(.borderedProminent)
             .controlSize(.small)
             .padding(.top, 4)
         }

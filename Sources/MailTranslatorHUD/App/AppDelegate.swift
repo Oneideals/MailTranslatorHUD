@@ -13,6 +13,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // 默认初始化窗口资源
         HUDWindowManager.shared.setupWindow()
+
+        // 开启随「邮件」应用联动观察器
+        MailWatcherService.shared.startObserving()
     }
 
     private func setupStatusItem() {
@@ -100,6 +103,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     public func applicationWillTerminate(_ notification: Notification) {
+        MailWatcherService.shared.stopObserving()
+
         if let monitor = globalEventMonitor {
             NSEvent.removeMonitor(monitor)
         }

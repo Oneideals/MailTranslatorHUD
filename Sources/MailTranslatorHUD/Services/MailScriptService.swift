@@ -29,15 +29,18 @@ public final class MailScriptService {
     /// 检查 Mail.app 是否正在运行
     public func isMailRunning() -> Bool {
         let apps = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.mail")
-        return !apps.isEmpty
+        return apps.contains { !$0.isTerminated }
     }
 
-    /// 获取 Mail.app 当前最前端窗口的 Bounds (基于 macOS 屏幕坐标系: 左下角为原点)
+    /// 获取 Mail.app 当前真实可见窗口的 Bounds (基于 macOS 屏幕坐标系: 左下角为原点)
     public func getMailWindowFrame() -> CGRect? {
+        guard isMailRunning() else { return nil }
+
         let script = """
         tell application "Mail"
-            if (count of windows) > 0 then
-                set winBounds to bounds of window 1
+            set visWins to (windows whose visible is true)
+            if (count of visWins) > 0 then
+                set winBounds to bounds of (item 1 of visWins)
                 return (item 1 of winBounds as string) & "," & (item 2 of winBounds as string) & "," & (item 3 of winBounds as string) & "," & (item 4 of winBounds as string)
             else
                 return "ERROR:NO_WINDOW"
@@ -60,17 +63,47 @@ public final class MailScriptService {
         let width = right - left
         let height = bottom - top
 
-        guard width > 50, height > 50 else { return nil }
+        guard width > 80, height > 80 else { return nil }
 
-        // 转换为 Cocoa 坐标系 (左下角为原点)
-        let screenHeight = NSScreen.main?.frame.height ?? 1080
-        let cocoaY = screenHeight - bottom
+        // 转换为标准 Cocoa 坐标系 (以 Primary Screen 的左下角为全局 (0,0))
+        let primaryHeight = NSScreen.screens.first?.frame.height ?? 1080
+        let cocoaY = primaryHeight - bottom
 
         return CGRect(x: left, y: cocoaY, width: width, height: height)
     }
 
-    /// 从 Mail.app 提取当前选中的邮件详情
-    public func fetchSelectedMail() throws -> (subject: String, sender: String, date: String, content: String) {
+    /// 轻量获取当前选中的邮件唯一标识（耗时仅数毫秒，用于侦测用户在 Mail 中是否切换了选中邮件）
+    public func getSelectedMailIdentifier() -> String? {
+        guard isMailRunning() else { return nil }
+
+        let script = """
+        tell application "Mail"
+            try
+                set sel to selection
+                if (count of sel) > 0 then
+                    return (id of item 1 of sel) as string
+                end if
+            end try
+            try
+                repeat with mv in message viewers
+                    set mvSel to selected messages of mv
+                    if (count of mvSel) > 0 then
+                        return (id of item 1 of mvSel) as string
+                    end if
+                end repeat
+            end try
+            return "NONE"
+        end tell
+        """
+
+        guard let output = runAppleScript(script), output != "NONE", !output.isEmpty, !output.contains("ERROR") else {
+            return nil
+        }
+        return output
+    }
+
+    /// 从 Mail.app 提取当前选中的邮件详情（支持多策略冗余容错：顶层 selection + 各 message viewers 的 selected messages）
+    public func fetchSelectedMail() throws -> (id: String, subject: String, sender: String, date: String, content: String) {
         guard isMailRunning() else {
             throw MailScriptError.mailNotRunning
         }
@@ -79,16 +112,59 @@ public final class MailScriptService {
         let delimiter = "====MT_DELIMITER===="
         let script = """
         tell application "Mail"
-            set sel to selection
-            if (count of sel) is 0 then
+            set theMsg to missing value
+            
+            -- 策略 1: 顶层 selection
+            try
+                set sel to selection
+                if (count of sel) > 0 then
+                    set theMsg to item 1 of sel
+                end if
+            end try
+            
+            -- 策略 2: message viewers 的 selected messages (解决失焦或子视图聚焦时 selection 为空的问题)
+            if theMsg is missing value then
+                try
+                    repeat with mv in message viewers
+                        set mvSel to selected messages of mv
+                        if (count of mvSel) > 0 then
+                            set theMsg to item 1 of mvSel
+                            exit repeat
+                        end if
+                    end repeat
+                end try
+            end if
+            
+            if theMsg is missing value then
                 return "ERROR:NO_SELECTION"
             end if
-            set theMsg to item 1 of sel
-            set msgSubject to subject of theMsg
-            set msgSender to sender of theMsg
-            set msgDate to (date received of theMsg) as string
-            set msgContent to content of theMsg
-            return msgSubject & "\(delimiter)" & msgSender & "\(delimiter)" & msgDate & "\(delimiter)" & msgContent
+            
+            set msgId to ""
+            try
+                set msgId to (id of theMsg) as string
+            end try
+            
+            set msgSubject to ""
+            try
+                set msgSubject to subject of theMsg
+            end try
+            
+            set msgSender to ""
+            try
+                set msgSender to sender of theMsg
+            end try
+            
+            set msgDate to ""
+            try
+                set msgDate to (date received of theMsg) as string
+            end try
+            
+            set msgContent to ""
+            try
+                set msgContent to content of theMsg
+            end try
+            
+            return msgId & "\(delimiter)" & msgSubject & "\(delimiter)" & msgSender & "\(delimiter)" & msgDate & "\(delimiter)" & msgContent
         end tell
         """
 
@@ -101,17 +177,21 @@ public final class MailScriptService {
         }
 
         let components = output.components(separatedBy: delimiter)
-        guard components.count >= 4 else {
+        guard components.count >= 5 else {
             throw MailScriptError.scriptExecutionFailed("解析邮件数据格式失败")
         }
 
-        let subject = components[0].trimmingCharacters(in: .whitespacesAndNewlines)
-        let sender = components[1].trimmingCharacters(in: .whitespacesAndNewlines)
-        let date = components[2].trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawId = components[0].trimmingCharacters(in: .whitespacesAndNewlines)
+        let subject = components[1].trimmingCharacters(in: .whitespacesAndNewlines)
+        let sender = components[2].trimmingCharacters(in: .whitespacesAndNewlines)
+        let date = components[3].trimmingCharacters(in: .whitespacesAndNewlines)
         // 拼接剩余部分（防止邮件正文内碰巧存在分隔符）
-        let content = components[3...].joined(separator: delimiter).trimmingCharacters(in: .newlines)
+        let content = components[4...].joined(separator: delimiter).trimmingCharacters(in: .newlines)
+
+        let finalId = !rawId.isEmpty ? rawId : "mail_\(abs((subject + sender + date).hashValue))"
 
         return (
+            id: finalId,
             subject: subject.isEmpty ? "(无主题)" : subject,
             sender: sender,
             date: date,
@@ -129,9 +209,26 @@ public final class MailScriptService {
 
         let script = """
         tell application "Mail"
-            set sel to selection
-            if (count of sel) > 0 then
-                set theMsg to item 1 of sel
+            set theMsg to missing value
+            try
+                set sel to selection
+                if (count of sel) > 0 then
+                    set theMsg to item 1 of sel
+                end if
+            end try
+            if theMsg is missing value then
+                try
+                    repeat with mv in message viewers
+                        set mvSel to selected messages of mv
+                        if (count of mvSel) > 0 then
+                            set theMsg to item 1 of mvSel
+                            exit repeat
+                        end if
+                    end repeat
+                end try
+            end if
+            
+            if theMsg is not missing value then
                 set replyMsg to reply theMsg with opening window
                 set content of replyMsg to "\(escapedBody)" & return & return & (content of replyMsg)
                 activate
@@ -148,6 +245,14 @@ public final class MailScriptService {
 
     // MARK: - 内部 AppleScript 执行封装
     private func runAppleScript(_ source: String) -> String? {
+        var errorDict: NSDictionary?
+        if let appleScript = NSAppleScript(source: source) {
+            let eventResult = appleScript.executeAndReturnError(&errorDict)
+            if errorDict == nil, let stringValue = eventResult.stringValue {
+                return stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
         process.arguments = ["-e", source]

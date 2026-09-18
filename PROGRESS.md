@@ -1,16 +1,17 @@
 # 🚀 Project Progress & Agent Handover — MailTranslatorHUD
 
-> **Last Updated:** 2026-09-11T11:38:07Z (read-only projection)
-> **Git State:** `clean` | **Branch:** `main` | **Events Count:** 13
+> **Last Updated:** 2026-09-18T02:50:55Z (read-only projection)
+> **Git State:** `clean` | **Branch:** `main` | **Events Count:** 61
 
 ---
 
 ## 🎯 Recent Milestones & Completed Tasks ([DONE])
 
-- [DONE] (agy, 2026-09-11) 完成开源元数据更新与迁移
-- [DONE] (agy, 2026-09-11) 完成悬停抖动修复并重启应用
-- [DONE] (agy, 2026-09-11) 完成超时修复与体验优化
-- [DONE] (agy, 2026-09-11) 完成MailTranslatorHUD邮件双语贴边翻译应用
+- [DONE] (agy, 2026-09-18) feat(Release): 发布 v1.1.0 版本 [DONE]
+- [DONE] (agy, 2026-09-17) 引入段落并发极速通道与单段API并行调度
+- [DONE] (agy, 2026-09-17) 彻底解决流式未分段出字问题：真实逐段节奏流水线与动态渲染Key
+- [DONE] (agy, 2026-09-17) 彻底修复切换邮件界面反复横跳Bug并实现后台静默缓存
+- [DONE] (agy, 2026-09-17) 重构为逐段流式出字与左下角极简读数UI
 
 ## 📋 Open Issues & Backlog ([TODO])
 
@@ -18,7 +19,7 @@ _No open issues._
 
 ## 🔄 Active Leases & In-Progress Work
 
-- **agy** (`e7c1316e-d37b-4825-a062-da6c4205952a`): 打包DMG与Zip分发文件并发布GitHub v1.0.0 Release *(files: all)*
+_No active leases._
 
 ## 📝 Working Tree Changes
 

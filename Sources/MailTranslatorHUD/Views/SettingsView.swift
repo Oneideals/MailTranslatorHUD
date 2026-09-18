@@ -32,7 +32,56 @@ struct SettingsView: View {
                         settings.resetToDefaults(for: newValue)
                     }
 
-                    if settings.provider != .mock {
+                    if settings.provider == .agyCLI {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 4) {
+                                if let detected = AppSettings.detectLocalAGyPath() {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .foregroundColor(.green)
+                                    Text("已检测到本地工具: \(detected)")
+                                        .font(.system(size: 11))
+                                        .foregroundColor(.secondary)
+                                } else {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .foregroundColor(.orange)
+                                    Text("未在常见目录检测到 agy，请手动填写路径")
+                                        .font(.system(size: 11))
+                                        .foregroundColor(.secondary)
+                                }
+                            }
+                            .padding(.vertical, 2)
+
+                            TextField("AGy 可执行文件路径 (留空使用自动检测):", text: $settings.agyPath)
+                                .textFieldStyle(.roundedBorder)
+
+                            HStack {
+                                TextField("模型名称 (Model):", text: $settings.modelName)
+                                    .textFieldStyle(.roundedBorder)
+
+                                Menu("常用模型") {
+                                    Button("gemini-3.8-flash-high (极速·推荐)") {
+                                        settings.modelName = "gemini-3.8-flash-high"
+                                    }
+                                    Button("gemini-3.7-flash-high") {
+                                        settings.modelName = "gemini-3.7-flash-high"
+                                    }
+                                    Button("gemini-3.1-pro-high (深度推理)") {
+                                        settings.modelName = "gemini-3.1-pro-high"
+                                    }
+                                    Button("claude-sonnet-4-6") {
+                                        settings.modelName = "claude-sonnet-4-6"
+                                    }
+                                    Button("claude-opus-4-6-thinking") {
+                                        settings.modelName = "claude-opus-4-6-thinking"
+                                    }
+                                }
+                            }
+
+                            Text("💡 经由本机 Google Antigravity CLI 驱动，免配置 API Key，完全继承本地已登录会话。")
+                                .font(.system(size: 11))
+                                .foregroundColor(.secondary)
+                        }
+                    } else if settings.provider != .mock {
                         TextField("API 端点 (Base URL):", text: $settings.apiEndpoint)
                             .textFieldStyle(.roundedBorder)
 
@@ -57,8 +106,15 @@ struct SettingsView: View {
                 }
 
                 Section("窗口交互选项") {
+                    Toggle("随「邮件」应用联动启闭", isOn: $settings.autoLinkWithMailApp)
                     Toggle("自动贴边吸附至 Mail 窗口", isOn: $settings.autoSnapToMailWindow)
                     Toggle("悬浮窗保持最前 (Always on Top)", isOn: $settings.keepWindowOnTop)
+
+                    if settings.autoLinkWithMailApp {
+                        Text("💡 打开或切换至「邮件」应用时浮窗自动弹出并吸附；退出或关闭邮件窗口时浮窗自动收起。")
+                            .font(.system(size: 11))
+                            .foregroundColor(.secondary)
+                    }
                 }
 
                 Section("快捷键") {
@@ -81,7 +137,16 @@ struct SettingsView: View {
             }
 
             HStack {
-                if settings.provider != .mock {
+                if settings.provider == .agyCLI {
+                    Button(action: testConnection) {
+                        if isTesting {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Text("测试 AGy CLI 连通性")
+                        }
+                    }
+                    .disabled(isTesting)
+                } else if settings.provider != .mock {
                     Button(action: testConnection) {
                         if isTesting {
                             ProgressView().controlSize(.small)
@@ -96,7 +161,7 @@ struct SettingsView: View {
             }
         }
         .padding(18)
-        .frame(width: 440, height: 430)
+        .frame(width: 460, height: 485)
     }
 
     private func testConnection() {

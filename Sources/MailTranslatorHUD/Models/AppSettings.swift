@@ -5,6 +5,7 @@ public enum TranslationProvider: String, CaseIterable, Identifiable, Codable, Se
     case deepseek = "DeepSeek (推荐·高性价比)"
     case openai = "OpenAI (GPT-4o / 4o-mini)"
     case custom = "自定义 OpenAI 兼容接口"
+    case agyCLI = "Google Antigravity (本地 AGy CLI)"
     case mock = "演示离线模式 (无需 API Key)"
 
     public var id: String { rawValue }
@@ -17,6 +18,8 @@ public enum TranslationProvider: String, CaseIterable, Identifiable, Codable, Se
             return "https://api.openai.com/v1"
         case .custom:
             return "https://api.example.com/v1"
+        case .agyCLI:
+            return ""
         case .mock:
             return ""
         }
@@ -30,6 +33,8 @@ public enum TranslationProvider: String, CaseIterable, Identifiable, Codable, Se
             return "gpt-4o-mini"
         case .custom:
             return "gpt-3.5-turbo"
+        case .agyCLI:
+            return "gemini-3.8-flash-high"
         case .mock:
             return "mock-engine"
         }
@@ -73,12 +78,20 @@ public struct TranslationConfig: Sendable {
     public let apiEndpoint: String
     public let apiKey: String
     public let modelName: String
+    public let agyPath: String
 
-    public init(provider: TranslationProvider, apiEndpoint: String, apiKey: String, modelName: String) {
+    public init(
+        provider: TranslationProvider,
+        apiEndpoint: String,
+        apiKey: String,
+        modelName: String,
+        agyPath: String = ""
+    ) {
         self.provider = provider
         self.apiEndpoint = apiEndpoint
         self.apiKey = apiKey
         self.modelName = modelName
+        self.agyPath = agyPath
     }
 }
 
@@ -90,18 +103,48 @@ public class AppSettings: ObservableObject {
     @AppStorage("apiEndpoint") public var apiEndpoint: String = "https://api.deepseek.com/v1"
     @AppStorage("apiKey") public var apiKey: String = ""
     @AppStorage("modelName") public var modelName: String = "deepseek-chat"
+    @AppStorage("agyPath") public var agyPath: String = ""
     @AppStorage("targetLanguage") public var targetLanguage: TargetLanguage = .zhHans
     @AppStorage("autoSnapToMailWindow") public var autoSnapToMailWindow: Bool = true
     @AppStorage("keepWindowOnTop") public var keepWindowOnTop: Bool = true
+    @AppStorage("autoLinkWithMailApp") public var autoLinkWithMailApp: Bool = true
 
     public init() {}
+
+    /// 自动探测本地存在的 agy 命令行工具绝对路径
+    nonisolated public static func detectLocalAGyPath() -> String? {
+        let fileManager = FileManager.default
+        let home = ProcessInfo.processInfo.environment["HOME"] ?? ("~" as NSString).expandingTildeInPath
+        let candidates = [
+            "\(home)/.local/bin/agy",
+            "/opt/homebrew/bin/agy",
+            "/usr/local/bin/agy",
+            "/usr/bin/agy"
+        ]
+        for path in candidates {
+            if fileManager.isExecutableFile(atPath: path) {
+                return path
+            }
+        }
+        return nil
+    }
+
+    /// 获取有效的 AGy 执行路径（优先使用设置中的自定义路径，若为空则自动探测）
+    public func resolvedAGyPath() -> String {
+        let trimmed = agyPath.trimmingCharacters(in: .whitespaces)
+        if !trimmed.isEmpty {
+            return (trimmed as NSString).expandingTildeInPath
+        }
+        return Self.detectLocalAGyPath() ?? "agy"
+    }
 
     public func toConfig() -> TranslationConfig {
         TranslationConfig(
             provider: provider,
             apiEndpoint: apiEndpoint,
             apiKey: apiKey,
-            modelName: modelName
+            modelName: modelName,
+            agyPath: resolvedAGyPath()
         )
     }
 

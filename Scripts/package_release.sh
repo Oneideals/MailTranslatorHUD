@@ -4,7 +4,7 @@ set -e
 PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$PROJECT_DIR"
 
-VERSION="v1.0.0"
+VERSION="${1:-v1.1.0}"
 APP_NAME="MailTranslatorHUD"
 APP_BUNDLE="$PROJECT_DIR/$APP_NAME.app"
 DMG_NAME="${APP_NAME}-${VERSION}.dmg"

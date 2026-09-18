@@ -36,12 +36,14 @@
 ### ✨ 核心特性
 
 - ⚡️ **快捷呼出 (⌥ + T / Option + T)**：在 Mail 中点击任意邮件，一键自动提取并翻译。
+- 🔄 **随「邮件」应用联动启闭**：打开或切换至 Apple Mail 时浮窗自动弹出并吸附；退出「邮件」或关闭所有邮件窗口时浮窗自动收起，真正无感伴随。
 - 🧲 **智能贴边磁吸**：高度自适应贴合 Mail 窗口，随 Mail 窗口移动贴合，右侧空间不足自动智能停靠左侧。
 - 📑 **三种呈现视图**：
   - **逐段双语对照**：原文与译文段落级排版，右上角 Overlay 复制按钮平滑淡入淡出；
   - **仅看译文**：沉浸式阅读译文，支持一键复制整篇译文；
   - **AI 摘要 & 快捷回复**：要旨提炼 + 待办清单 + 3 种语气一键调起回信。
 - 🌐 **灵活的多模型支持**：
+  - 支持 **Google Antigravity (本地 AGy CLI)**：直接调用本机已授权的 `agy` 命令行，免 API Key、零额外配置，无缝驱动 Gemini 3.8 Flash / Claude 3.7 / 4.6 等前沿大模型；
   - 支持 **DeepSeek**（高性价比推荐）、**OpenAI (GPT-4o / GPT-4o-mini)**、任何兼容 OpenAI 的自定义端点（支持深度推理/长文本模型）；
   - 内置 **离线演示模式 (Mock Engine)**，无需 API Key 也能开箱体验完整闭环。
 - ⏱️ **长邮件与思考模型优化**：内置 180s 宽裕超时配置、实时耗时计数与段落聚合算法。
@@ -89,7 +91,7 @@ open MailTranslatorHUD.app
 - **Magnetic Snapping**: Calculates the precise window geometry of Mail.app and snaps to its right edge using a translucent blur material (`NSVisualEffectView`).
 - **Bilingual & Summary Views**: Paragraph-by-paragraph parallel translation, TL;DR summaries, key action items, and 3-tone reply suggestions.
 - **One-Click Mail Reply**: Generates email reply drafts and inserts them directly into a newly opened Mail.app reply composer with a single click.
-- **Flexible Engine Support**: Works with DeepSeek, OpenAI, or any OpenAI-compatible custom endpoints, with a built-in zero-config Mock Mode.
+- **Flexible Engine Support**: Works with local **Google Antigravity (AGy CLI)** without API keys, DeepSeek, OpenAI, or any OpenAI-compatible custom endpoints, with a built-in zero-config Mock Mode.
 
 ---
 
@@ -107,6 +109,7 @@ MailTranslatorHUD/
 │   │   └── AppSettings.swift                 # Persistent Config Model (Strict Concurrency Safe)
 │   ├── Services/
 │   │   ├── MailScriptService.swift           # AppleScript IPC with Apple Mail.app
+│   │   ├── MailWatcherService.swift          # Mail.app Lifecycle & Auto-Link Watcher
 │   │   ├── TranslationService.swift          # AI Translation & Prompt Pipeline
 │   │   └── WindowPlacementService.swift      # Magnetic Window Snapping Logic
 │   ├── Window/

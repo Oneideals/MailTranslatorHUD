@@ -7,83 +7,442 @@ public final class TranslationService: Sendable {
 
     private init() {
         let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 180 // 提高单次请求超时到 3 分钟，兼容深度思考大模型
+        config.timeoutIntervalForRequest = 180
         config.timeoutIntervalForResource = 300
         self.customSession = URLSession(configuration: config)
     }
 
-    /// 将纯文本智能清洗与合并，避免过度切碎段落
-    public func splitIntoParagraphs(text: String) -> [EmailParagraph] {
-        let lines = text.components(separatedBy: "\n")
-        var rawChunks: [String] = []
-        var currentChunk: [String] = []
+    // MARK: - 文本智能清洗与段落分段（含免责声明剪枝）
 
-        for line in lines {
+    /// 识别邮件末尾常见的通用合规法律免责、退订及模板噪声行
+    private func isDisclaimerOrFooterLine(_ line: String) -> Bool {
+        let lower = line.lowercased()
+        if lower.contains("confidentiality notice") ||
+            lower.contains("this e-mail and any files transmitted") ||
+            lower.contains("this email and any files transmitted") ||
+            lower.contains("the information contained in this message is") ||
+            lower.contains("if you are not the intended recipient") ||
+            lower.contains("please notify the sender immediately") ||
+            lower.contains("unsubscribe from this list") ||
+            lower.contains("click here to unsubscribe") ||
+            lower.contains("to unsubscribe, please") ||
+            lower.contains("this email was sent to") ||
+            lower.contains("view our privacy policy") ||
+            lower.contains("all rights reserved.") {
+            return true
+        }
+        return false
+    }
+
+    /// 将纯文本智能清洗与分段，保持段落自然独立与对齐，并剔除法律免责与模板噪声
+    public func splitIntoParagraphs(text: String) -> [EmailParagraph] {
+        let normalized = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+
+        let rawLines = normalized.components(separatedBy: "\n")
+        var cleanedLines: [String] = []
+
+        for line in rawLines {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
-            // 过滤邮件常见无意义占位行
-            if trimmed.isEmpty || trimmed == "￼" || trimmed.lowercased() == "view in browser" {
-                if !currentChunk.isEmpty {
-                    rawChunks.append(currentChunk.joined(separator: " "))
-                    currentChunk.removeAll()
+            if trimmed == "￼" ||
+                trimmed.lowercased() == "view in browser" ||
+                trimmed.lowercased().starts(with: "to view this email as a web page") ||
+                isDisclaimerOrFooterLine(trimmed) {
+                continue
+            }
+            cleanedLines.append(trimmed)
+        }
+
+        var paragraphs: [String] = []
+        var currentLines: [String] = []
+
+        func flushCurrent() {
+            let joined = currentLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !joined.isEmpty {
+                paragraphs.append(joined)
+            }
+            currentLines.removeAll()
+        }
+
+        for line in cleanedLines {
+            if line.isEmpty {
+                flushCurrent()
+                continue
+            }
+
+            let isList = isListItemLine(line)
+            let isGreeting = isGreetingLine(line)
+            let isSignoff = isSignoffLine(line)
+            let isHeader = isSectionHeaderLine(line)
+
+            if isList || isGreeting || isSignoff || isHeader {
+                flushCurrent()
+                currentLines.append(line)
+                if isGreeting || isHeader || isSignoff {
+                    flushCurrent()
                 }
             } else {
-                currentChunk.append(trimmed)
+                if currentLines.isEmpty {
+                    currentLines.append(line)
+                } else {
+                    let prevLine = currentLines.last!
+                    let prevTrimmed = prevLine.trimmingCharacters(in: .whitespaces)
+                    let prevEndsWithPunctuation = prevTrimmed.hasSuffix(".") || prevTrimmed.hasSuffix("!") || prevTrimmed.hasSuffix("?")
+                        || prevTrimmed.hasSuffix("。") || prevTrimmed.hasSuffix("！") || prevTrimmed.hasSuffix("？")
+                        || prevTrimmed.hasSuffix(":") || prevTrimmed.hasSuffix("：") || prevTrimmed.hasSuffix(";") || prevTrimmed.hasSuffix("；")
+
+                    if prevEndsWithPunctuation {
+                        flushCurrent()
+                        currentLines.append(line)
+                    } else {
+                        let isPrevCJK = prevTrimmed.unicodeScalars.contains { $0.value >= 0x4E00 && $0.value <= 0x9FFF }
+                        let isCurrCJK = line.unicodeScalars.contains { $0.value >= 0x4E00 && $0.value <= 0x9FFF }
+
+                        if isPrevCJK || isCurrCJK {
+                            currentLines[currentLines.count - 1] = prevLine + line
+                        } else {
+                            currentLines[currentLines.count - 1] = prevLine + " " + line
+                        }
+                    }
+                }
             }
         }
-        if !currentChunk.isEmpty {
-            rawChunks.append(currentChunk.joined(separator: " "))
-        }
+        flushCurrent()
 
-        // 智能语义聚合：若前一个 chunk 很短（如标题或小标），与后一个 chunk 合并
-        var merged: [String] = []
-        var i = 0
-        while i < rawChunks.count {
-            var item = rawChunks[i]
-            // 如果只有几个词的小标（例如 "Privacy Statement"），尝试拼接下一段
-            if item.count < 35 && i + 1 < rawChunks.count {
-                item = item + "\n" + rawChunks[i + 1]
-                i += 1
-            }
-            merged.append(item)
-            i += 1
-        }
-
-        let cleaned = merged
+        let validParagraphs = paragraphs
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
 
-        if cleaned.isEmpty {
+        if validParagraphs.isEmpty {
             return [EmailParagraph(original: "(正文为空)")]
         }
 
-        return cleaned.map { EmailParagraph(original: $0) }
+        return validParagraphs.map { EmailParagraph(original: $0) }
     }
 
-    /// 核心翻译流程：执行 AI 全文翻译、提炼摘要与回复建议
+    private func isListItemLine(_ line: String) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("• ") || trimmed.hasPrefix("+ ") || trimmed.hasPrefix("— ") {
+            return true
+        }
+        if let regex = try? NSRegularExpression(pattern: #"^(\d{1,3}[\.\)]|[\(\[]\d{1,3}[\)\]]|[a-zA-Z][\.\)])\s+"#) {
+            let range = NSRange(location: 0, length: trimmed.utf16.count)
+            if regex.firstMatch(in: trimmed, options: [], range: range) != nil {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func isGreetingLine(_ line: String) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        if trimmed.count > 60 { return false }
+        let lower = trimmed.lowercased()
+        let prefixes = ["hi ", "hi,", "hello ", "hello,", "dear ", "hey ", "good morning", "good afternoon", "good evening", "greetings"]
+        for p in prefixes {
+            if lower.hasPrefix(p) { return true }
+        }
+        let zhPrefixes = ["尊敬的", "您好", "各位好", "大家好", "致：", "致:"]
+        for p in zhPrefixes {
+            if trimmed.hasPrefix(p) { return true }
+        }
+        return false
+    }
+
+    private func isSignoffLine(_ line: String) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        if trimmed.count > 50 { return false }
+        let lower = trimmed.lowercased()
+        let signoffs = ["best regards", "warm regards", "regards", "best,", "best.", "thanks,", "thanks.", "thank you,", "thank you.", "sincerely", "cheers", "yours faithfully", "yours sincerely"]
+        for s in signoffs {
+            if lower.hasPrefix(s) { return true }
+        }
+        let zhSignoffs = ["此致", "祝好", "顺祝商祺", "顺祝", "商祺"]
+        for s in zhSignoffs {
+            if trimmed.hasPrefix(s) { return true }
+        }
+        return false
+    }
+
+    private func isSectionHeaderLine(_ line: String) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        if trimmed.count >= 3 && trimmed.count <= 45 && (trimmed.hasSuffix(":") || trimmed.hasSuffix("：")) {
+            return true
+        }
+        return false
+    }
+
+    // MARK: - 核心逐段流水线流式翻译
+
+    /// 逐段流水线流式翻译：
+    /// 一段接一段顺序流式推进，文字像打字机一样一段一段出来
+    /// 既不影响前面已翻译段落的阅读，也大幅降低单段延迟，杜绝段落对齐错乱
+    public func translateEmailSegmentStreaming(
+        message: EmailMessage,
+        targetLang: TargetLanguage,
+        config: TranslationConfig,
+        onParagraphChunk: @Sendable @escaping (Int, String) -> Void,
+        onParagraphComplete: @Sendable @escaping (Int, String) -> Void,
+        onProgressUpdate: @Sendable @escaping (Int, Int) -> Void,
+        onSummaryUpdate: @Sendable @escaping (String?, [String], [ReplySuggestion]) -> Void
+    ) async throws -> EmailMessage {
+        // 1. 检查 LRU 内存缓存（0ms 秒开）
+        let cacheKey = MailCacheService.makeCacheKey(mailId: message.id, content: message.rawContent, targetLang: targetLang)
+        if let cached = MailCacheService.shared.get(key: cacheKey) {
+            for (index, para) in cached.paragraphs.enumerated() {
+                if let trans = para.translated {
+                    onParagraphComplete(index, trans)
+                }
+            }
+            onProgressUpdate(cached.paragraphs.count, cached.paragraphs.count)
+            onSummaryUpdate(cached.summary, cached.actionItems, cached.replySuggestions)
+            return cached
+        }
+
+        // 2. Mock 演示模式
+        if config.provider == .mock {
+            return try await executeMockSegmentStreaming(
+                message: message,
+                targetLang: targetLang,
+                cacheKey: cacheKey,
+                onParagraphChunk: onParagraphChunk,
+                onParagraphComplete: onParagraphComplete,
+                onProgressUpdate: onProgressUpdate,
+                onSummaryUpdate: onSummaryUpdate
+            )
+        }
+
+        // 3. 本地 AGy CLI 模式
+        if config.provider == .agyCLI {
+            return try await executeAGySegmentStreaming(
+                message: message,
+                targetLang: targetLang,
+                config: config,
+                cacheKey: cacheKey,
+                onParagraphChunk: onParagraphChunk,
+                onParagraphComplete: onParagraphComplete,
+                onProgressUpdate: onProgressUpdate,
+                onSummaryUpdate: onSummaryUpdate
+            )
+        }
+
+        // 4. 若无 API Key 走 Mock 演示
+        if config.apiKey.trimmingCharacters(in: .whitespaces).isEmpty {
+            return try await executeMockSegmentStreaming(
+                message: message,
+                targetLang: targetLang,
+                cacheKey: cacheKey,
+                onParagraphChunk: onParagraphChunk,
+                onParagraphComplete: onParagraphComplete,
+                onProgressUpdate: onProgressUpdate,
+                onSummaryUpdate: onSummaryUpdate
+            )
+        }
+
+        // 5. 真实大模型 API：逐段流式出字 + 后台并发摘要提炼
+        return try await executeAPISegmentStreaming(
+            message: message,
+            targetLang: targetLang,
+            config: config,
+            cacheKey: cacheKey,
+            onParagraphChunk: onParagraphChunk,
+            onParagraphComplete: onParagraphComplete,
+            onProgressUpdate: onProgressUpdate,
+            onSummaryUpdate: onSummaryUpdate
+        )
+    }
+
+    /// 兼容老接口
+    public func translateEmailProgressive(
+        message: EmailMessage,
+        targetLang: TargetLanguage,
+        config: TranslationConfig,
+        onParagraphUpdate: @Sendable @escaping (Int, String) -> Void,
+        onSummaryUpdate: @Sendable @escaping (String?, [String], [ReplySuggestion]) -> Void
+    ) async throws -> EmailMessage {
+        try await translateEmailSegmentStreaming(
+            message: message,
+            targetLang: targetLang,
+            config: config,
+            onParagraphChunk: { _, _ in },
+            onParagraphComplete: onParagraphUpdate,
+            onProgressUpdate: { _, _ in },
+            onSummaryUpdate: onSummaryUpdate
+        )
+    }
+
     public func translateEmail(
         message: EmailMessage,
         targetLang: TargetLanguage,
         config: TranslationConfig
     ) async throws -> EmailMessage {
-        // 检查是否走演示模式或未填写 API Key
-        if config.provider == .mock || config.apiKey.trimmingCharacters(in: .whitespaces).isEmpty {
-            return generateMockTranslation(message: message, targetLang: targetLang)
-        }
-
-        // 真实 API 请求 (OpenAI 兼容协议)
-        return try await requestAIAnalysis(
+        try await translateEmailProgressive(
             message: message,
             targetLang: targetLang,
-            config: config
+            config: config,
+            onParagraphUpdate: { _, _ in },
+            onSummaryUpdate: { _, _, _ in }
         )
     }
 
-    // MARK: - 调用 OpenAI 兼容接口
-    private func requestAIAnalysis(
+    // MARK: - 大模型逐段流式流水线执行
+
+    private func executeAPISegmentStreaming(
         message: EmailMessage,
         targetLang: TargetLanguage,
-        config: TranslationConfig
+        config: TranslationConfig,
+        cacheKey: String,
+        onParagraphChunk: @Sendable @escaping (Int, String) -> Void,
+        onParagraphComplete: @Sendable @escaping (Int, String) -> Void,
+        onProgressUpdate: @Sendable @escaping (Int, Int) -> Void,
+        onSummaryUpdate: @Sendable @escaping (String?, [String], [ReplySuggestion]) -> Void
     ) async throws -> EmailMessage {
+        var updatedMessage = message
+        let totalCount = message.paragraphs.count
+
+        // 后台并发启动摘要与建议提炼任务（不阻塞正文出字）
+        let summaryTask = Task { () -> (String?, [String], [ReplySuggestion]) in
+            do {
+                return try await self.requestSummaryAndSuggestions(
+                    message: message,
+                    targetLang: targetLang,
+                    config: config
+                )
+            } catch {
+                return (nil, [], [])
+            }
+        }
+
+        // ⚡️ 核心：段落并发极速通道 (Parallel Concurrency Pipeline)
+        // 1. 网络层：所有段落几乎在同一毫秒并发发起翻译请求，网络与模型推理总耗时从 N段累加 骤降为 单段耗时！
+        let parallelTasks = message.paragraphs.enumerated().map { (index, para) in
+            Task { () -> (Int, String) in
+                do {
+                    let trans = try await self.fetchSingleParagraphTranslation(
+                        text: para.original,
+                        targetLang: targetLang,
+                        config: config
+                    )
+                    return (index, trans)
+                } catch {
+                    return (index, para.original)
+                }
+            }
+        }
+
+        // 2. 展现层：前台按顺序丝滑打字涌现，段落0打字时段落1、2、3已在后台并行就绪，零网络等待无缝衔接！
+        for (index, task) in parallelTasks.enumerated() {
+            onProgressUpdate(index + 1, totalCount)
+            let (_, transText) = await task.value
+
+            // 逐字平滑打字流出（10ms/字）
+            for char in transText {
+                try? await Task.sleep(nanoseconds: 10_000_000)
+                onParagraphChunk(index, String(char))
+            }
+
+            updatedMessage.paragraphs[index].translated = transText
+            updatedMessage.paragraphs[index].isLoading = false
+            onParagraphComplete(index, transText)
+
+            // 每段打完留存 60ms 节奏间隔
+            try? await Task.sleep(nanoseconds: 60_000_000)
+        }
+
+        // 等待后台摘要完成
+        let (summary, actions, suggestions) = await summaryTask.value
+        updatedMessage.summary = summary
+        updatedMessage.actionItems = actions
+        updatedMessage.replySuggestions = suggestions
+        updatedMessage.isSummaryLoading = false
+
+        onSummaryUpdate(summary, actions, suggestions)
+        MailCacheService.shared.set(key: cacheKey, message: updatedMessage, targetLang: targetLang)
+        return updatedMessage
+    }
+
+    /// 单段极速获取：直接发送轻量 prompt，获取纯净翻译文本（并发通道核心调用）
+    private func fetchSingleParagraphTranslation(
+        text: String,
+        targetLang: TargetLanguage,
+        config: TranslationConfig
+    ) async throws -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return "" }
+
+        var endpoint = config.apiEndpoint.trimmingCharacters(in: .whitespaces)
+        if endpoint.isEmpty {
+            endpoint = config.provider.defaultBaseURL
+        }
+        if endpoint.hasSuffix("/") {
+            endpoint = String(endpoint.dropLast())
+        }
+        if !endpoint.hasSuffix("/chat/completions") {
+            endpoint += "/chat/completions"
+        }
+
+        guard let url = URL(string: endpoint) else {
+            throw URLError(.badURL)
+        }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(config.apiKey)", forHTTPHeaderField: "Authorization")
+        request.timeoutInterval = 30
+
+        let systemPrompt = """
+        你是一个精准高效的商务邮件翻译引擎。
+        请将输入的内容直接翻译为【\(targetLang.displayName)】。
+        【要求】：仅输出翻译后的文字本身，严禁输出任何前后缀解释、问候或多余标记。
+        """
+
+        let bodyPayload: [String: Any] = [
+            "model": config.modelName,
+            "messages": [
+                ["role": "system", "content": systemPrompt],
+                ["role": "user", "content": text]
+            ],
+            "temperature": 0.2
+        ]
+
+        request.httpBody = try JSONSerialization.data(withJSONObject: bodyPayload)
+
+        let (data, response) = try await customSession.data(for: request)
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw URLError(.badServerResponse)
+        }
+
+        guard (200...299).contains(httpResponse.statusCode) else {
+            throw NSError(domain: "TranslationService", code: httpResponse.statusCode, userInfo: [NSLocalizedDescriptionKey: "单段并发 API 异常 (\(httpResponse.statusCode))"])
+        }
+
+        struct FastChatResponse: Decodable {
+            struct Choice: Decodable {
+                struct Message: Decodable {
+                    let content: String?
+                }
+                let message: Message
+            }
+            let choices: [Choice]
+        }
+
+        if let decoded = try? JSONDecoder().decode(FastChatResponse.self, from: data),
+           let content = decoded.choices.first?.message.content {
+            return content.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        return ""
+    }
+
+    /// 单段极速流式翻译：Prompt 极小，TTFT 低至 200~400ms，文字逐字流式打字机涌出
+    private func streamSingleParagraph(
+        text: String,
+        targetLang: TargetLanguage,
+        config: TranslationConfig,
+        onChunk: @Sendable @escaping (String) -> Void
+    ) async throws -> String {
         var endpoint = config.apiEndpoint.trimmingCharacters(in: .whitespaces)
         if endpoint.hasSuffix("/") {
             endpoint = String(endpoint.dropLast())
@@ -100,42 +459,111 @@ public final class TranslationService: Sendable {
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("Bearer \(config.apiKey)", forHTTPHeaderField: "Authorization")
-        request.timeoutInterval = 180
+        request.timeoutInterval = 45
 
         let systemPrompt = """
-        你是一个最高级别的邮件翻译与沟通助手。
-        你的任务是：将用户的外语邮件翻译为目标语言（\(targetLang.displayName)），并提供结构化摘要与智能回复建议。
-        请直接输出严格合法的 JSON 对象，无需任何前缀、后缀或多余的冗长推导：
-        {
-          "summary": "简明扼要的一句话摘要（核心主题与结论）",
-          "actionItems": ["待办要点1", "待办要点2"],
-          "translatedParagraphs": ["段落1译文", "段落2译文"],
-          "replySuggestions": [
-            {"tone": "积极同意 / 接受", "text": "回复草稿1..."},
-            {"tone": "委婉推辞 / 暂缓", "text": "回复草稿2..."},
-            {"tone": "请求更多细节 / 澄清", "text": "回复草稿3..."}
-          ]
-        }
-        注意：
-        1. translatedParagraphs 数组元素个数必须与输入的段落数组严格一一对应；
-        2. 保持商务、准确、流畅的邮件语调，人名、日期、专有名词准确无误；
-        3. 回复草稿请使用适合发送给原作者的语言（如原作为英语，则用专业地道英文并附带中文括号解释）。
+        你是一个精准高效的商务邮件翻译引擎。
+        请将输入的内容直接翻译为【\(targetLang.displayName)】。
+        【要求】：仅输出翻译后的文字本身，严禁输出任何前后缀解释、问候或多余标记。
         """
-
-        let inputDict: [String: Any] = [
-            "subject": message.subject,
-            "sender": message.sender,
-            "paragraphs": message.paragraphs.map { $0.original }
-        ]
-
-        let userPromptData = try JSONSerialization.data(withJSONObject: inputDict, options: .prettyPrinted)
-        let userPromptString = String(data: userPromptData, encoding: .utf8) ?? message.rawContent
 
         let bodyPayload: [String: Any] = [
             "model": config.modelName,
             "messages": [
                 ["role": "system", "content": systemPrompt],
-                ["role": "user", "content": userPromptString]
+                ["role": "user", "content": text]
+            ],
+            "temperature": 0.2,
+            "stream": true
+        ]
+
+        request.httpBody = try JSONSerialization.data(withJSONObject: bodyPayload)
+
+        let (asyncBytes, response) = try await customSession.bytes(for: request)
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw URLError(.badServerResponse)
+        }
+
+        guard (200...299).contains(httpResponse.statusCode) else {
+            throw NSError(domain: "TranslationService", code: httpResponse.statusCode, userInfo: [NSLocalizedDescriptionKey: "单段流式 API 异常 (\(httpResponse.statusCode))"])
+        }
+
+        var fullResult = ""
+        for try await line in asyncBytes.lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard trimmed.hasPrefix("data:") else { continue }
+            let dataStr = trimmed.dropFirst(5).trimmingCharacters(in: .whitespaces)
+            if dataStr == "[DONE]" { break }
+
+            guard let jsonData = dataStr.data(using: .utf8),
+                  let chunk = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any],
+                  let choices = chunk["choices"] as? [[String: Any]],
+                  let delta = choices.first?["delta"] as? [String: Any],
+                  let content = delta["content"] as? String else {
+                continue
+            }
+
+            fullResult += content
+            onChunk(content)
+        }
+
+        return fullResult.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 阶段 2：轻量提炼摘要与回复建议 (快速返回 ~200 tokens)
+    public func requestSummaryAndSuggestions(
+        message: EmailMessage,
+        targetLang: TargetLanguage,
+        config: TranslationConfig
+    ) async throws -> (summary: String?, actionItems: [String], suggestions: [ReplySuggestion]) {
+        var endpoint = config.apiEndpoint.trimmingCharacters(in: .whitespaces)
+        if endpoint.isEmpty {
+            endpoint = config.provider.defaultBaseURL
+        }
+        if endpoint.hasSuffix("/") {
+            endpoint = String(endpoint.dropLast())
+        }
+        if !endpoint.hasSuffix("/chat/completions") {
+            endpoint += "/chat/completions"
+        }
+
+        guard let url = URL(string: endpoint) else {
+            throw URLError(.badURL)
+        }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(config.apiKey)", forHTTPHeaderField: "Authorization")
+        request.timeoutInterval = 45
+
+        let systemPrompt = """
+        你是一个最高级别的邮件沟通分析助理。
+        请根据邮件内容生成结构化摘要与智能回复建议。请直接输出合法的 JSON 对象，无需多余文字：
+        {
+          "summary": "一句话核心速览（目标语言：\(targetLang.displayName)）",
+          "actionItems": ["待办项1", "待办项2"],
+          "replySuggestions": [
+            {"tone": "积极同意 / 推进", "text": "回复草稿1..."},
+            {"tone": "委婉推辞 / 暂缓", "text": "回复草稿2..."},
+            {"tone": "请求澄清 / 细节", "text": "回复草稿3..."}
+          ]
+        }
+        回复草稿请使用适合发送给原作者的语言（若原文为英语则草稿用专业地道英文）。
+        """
+
+        let promptContent = """
+        发件人: \(message.sender)
+        主题: \(message.subject)
+        邮件正文节选:
+        \(message.paragraphs.prefix(6).map { $0.original }.joined(separator: "\n\n"))
+        """
+
+        let bodyPayload: [String: Any] = [
+            "model": config.modelName,
+            "messages": [
+                ["role": "system", "content": systemPrompt],
+                ["role": "user", "content": promptContent]
             ],
             "temperature": 0.2,
             "response_format": ["type": "json_object"]
@@ -144,16 +572,11 @@ public final class TranslationService: Sendable {
         request.httpBody = try JSONSerialization.data(withJSONObject: bodyPayload)
 
         let (data, response) = try await customSession.data(for: request)
-        guard let httpResponse = response as? HTTPURLResponse else {
-            throw URLError(.badServerResponse)
+        guard let httpResponse = response as? HTTPURLResponse, (200...299).contains(httpResponse.statusCode) else {
+            return (nil, [], [])
         }
 
-        guard (200...299).contains(httpResponse.statusCode) else {
-            let errorText = String(data: data, encoding: .utf8) ?? "未知响应"
-            throw NSError(domain: "TranslationService", code: httpResponse.statusCode, userInfo: [NSLocalizedDescriptionKey: "API 返回错误 (\(httpResponse.statusCode)): \(errorText)"])
-        }
-
-        struct ChatCompletionResponse: Decodable {
+        struct FastSummaryResponse: Decodable {
             struct Choice: Decodable {
                 struct Message: Decodable {
                     let content: String?
@@ -163,15 +586,14 @@ public final class TranslationService: Sendable {
             let choices: [Choice]
         }
 
-        let decoded = try JSONDecoder().decode(ChatCompletionResponse.self, from: data)
-        guard let contentString = decoded.choices.first?.message.content, !contentString.isEmpty else {
-            throw NSError(domain: "TranslationService", code: -1, userInfo: [NSLocalizedDescriptionKey: "AI 未返回有效内容"])
+        guard let decoded = try? JSONDecoder().decode(FastSummaryResponse.self, from: data),
+              let contentString = decoded.choices.first?.message.content else {
+            return (nil, [], [])
         }
 
-        struct ParsedResult: Decodable {
+        struct ParsedSummary: Decodable {
             let summary: String?
             let actionItems: [String]?
-            let translatedParagraphs: [String]?
             struct Suggestion: Decodable {
                 let tone: String
                 let text: String
@@ -179,54 +601,56 @@ public final class TranslationService: Sendable {
             let replySuggestions: [Suggestion]?
         }
 
-        guard let innerData = contentString.data(using: .utf8),
-              let result = try? JSONDecoder().decode(ParsedResult.self, from: innerData) else {
-            var fallback = message
-            fallback.summary = "翻译完成"
-            for i in 0..<fallback.paragraphs.count {
-                fallback.paragraphs[i].translated = contentString
-            }
-            return fallback
+        let cleanJSON = Self.extractJSONString(from: contentString)
+        guard let innerData = cleanJSON.data(using: .utf8),
+              let result = try? JSONDecoder().decode(ParsedSummary.self, from: innerData) else {
+            return (nil, [], [])
         }
 
-        var finalMessage = message
-        finalMessage.summary = result.summary
-        finalMessage.actionItems = result.actionItems ?? []
-
-        if let transList = result.translatedParagraphs {
-            for (index, trans) in transList.enumerated() {
-                if index < finalMessage.paragraphs.count {
-                    finalMessage.paragraphs[index].translated = trans
-                }
-            }
+        let suggestions = (result.replySuggestions ?? []).map {
+            ReplySuggestion(tone: $0.tone, text: $0.text)
         }
 
-        if let suggestions = result.replySuggestions {
-            finalMessage.replySuggestions = suggestions.map {
-                ReplySuggestion(tone: $0.tone, text: $0.text)
-            }
-        }
-
-        return finalMessage
+        return (result.summary, result.actionItems ?? [], suggestions)
     }
 
-    // MARK: - 智能 Mock 演示模式（无需 API Key）
-    private func generateMockTranslation(
+    // MARK: - Mock 与 AGy 模式
+
+    private func executeMockSegmentStreaming(
         message: EmailMessage,
-        targetLang: TargetLanguage
-    ) -> EmailMessage {
+        targetLang: TargetLanguage,
+        cacheKey: String,
+        onParagraphChunk: @Sendable @escaping (Int, String) -> Void,
+        onParagraphComplete: @Sendable @escaping (Int, String) -> Void,
+        onProgressUpdate: @Sendable @escaping (Int, Int) -> Void,
+        onSummaryUpdate: @Sendable @escaping (String?, [String], [ReplySuggestion]) -> Void
+    ) async throws -> EmailMessage {
         var updated = message
+        let totalCount = message.paragraphs.count
+
+        for i in 0..<totalCount {
+            onProgressUpdate(i + 1, totalCount)
+            let orig = updated.paragraphs[i].original
+            let prefix = "[译文 - \(targetLang.displayName)] "
+            let fullTrans = prefix + orig
+
+            // 模拟平滑逐字打字机流式输出
+            for char in fullTrans {
+                try? await Task.sleep(nanoseconds: 12_000_000) // 12ms 逐字涌出
+                onParagraphChunk(i, String(char))
+            }
+
+            updated.paragraphs[i].translated = fullTrans
+            updated.paragraphs[i].isLoading = false
+            onParagraphComplete(i, fullTrans)
+            try? await Task.sleep(nanoseconds: 60_000_000)
+        }
+
         updated.summary = "【演示模式】此邮件主要讨论了关于「\(message.subject)」的业务协作与进度同步，未发现紧急阻碍。"
         updated.actionItems = [
             "确认邮件中提及的方案排期与交付物规格",
             "在本周五下午 5:00 前答复发件人"
         ]
-
-        for i in 0..<updated.paragraphs.count {
-            let orig = updated.paragraphs[i].original
-            updated.paragraphs[i].translated = "[译文 - \(targetLang.displayName)] " + orig
-        }
-
         updated.replySuggestions = [
             ReplySuggestion(
                 tone: "积极接受 (Accept)",
@@ -241,7 +665,259 @@ public final class TranslationService: Sendable {
                 text: "Hi \(message.sender.components(separatedBy: "<").first ?? "there"),\n\nThank you for the note. Currently our schedule is fully committed, but I will review this again next week and follow up.\n\nBest regards,"
             )
         ]
+        updated.isSummaryLoading = false
 
+        onSummaryUpdate(updated.summary, updated.actionItems, updated.replySuggestions)
+        MailCacheService.shared.set(key: cacheKey, message: updated, targetLang: targetLang)
         return updated
+    }
+
+    private func executeAGySegmentStreaming(
+        message: EmailMessage,
+        targetLang: TargetLanguage,
+        config: TranslationConfig,
+        cacheKey: String,
+        onParagraphChunk: @Sendable @escaping (Int, String) -> Void,
+        onParagraphComplete: @Sendable @escaping (Int, String) -> Void,
+        onProgressUpdate: @Sendable @escaping (Int, Int) -> Void,
+        onSummaryUpdate: @Sendable @escaping (String?, [String], [ReplySuggestion]) -> Void
+    ) async throws -> EmailMessage {
+        var updated = message
+        let totalCount = message.paragraphs.count
+
+        let systemPrompt = """
+        你是一个精准高效的商务邮件逐段翻译引擎。
+        请将输入的邮件段落翻译为【\(targetLang.displayName)】。每一段翻译前标注 [P1]、[P2]...，严格 1:1 对齐，不要输出任何多余废话。
+        """
+
+        var formattedInput = ""
+        for (i, p) in message.paragraphs.enumerated() {
+            formattedInput += "[P\(i + 1)]\n\(p.original)\n\n"
+        }
+
+        let fullPrompt = "\(systemPrompt)\n\n\(formattedInput)"
+        let rawOutput = try await executeAGyCommand(
+            prompt: fullPrompt,
+            model: config.modelName.isEmpty ? nil : config.modelName,
+            customExecutable: config.agyPath.isEmpty ? nil : config.agyPath
+        )
+
+        let tagRegex = try NSRegularExpression(pattern: #"\[P(\d+)\]"#)
+        let nsString = rawOutput as NSString
+        let matches = tagRegex.matches(in: rawOutput, options: [], range: NSRange(location: 0, length: nsString.length))
+
+        var parsedParagraphs: [Int: String] = [:]
+        for i in 0..<matches.count {
+            let cur = matches[i]
+            let pNum = Int(nsString.substring(with: cur.range(at: 1))) ?? (i + 1)
+            let pIdx = pNum - 1
+            guard pIdx < totalCount else { continue }
+
+            let endLoc = (i + 1 < matches.count) ? matches[i + 1].range.lowerBound : nsString.length
+            let length = endLoc - cur.range.upperBound
+            if length > 0 {
+                let trans = nsString.substring(with: NSRange(location: cur.range.upperBound, length: length)).trimmingCharacters(in: .whitespacesAndNewlines)
+                parsedParagraphs[pIdx] = trans
+            }
+        }
+
+        // 核心：严格一段一段推进，文字一段一段如打字机涌出！
+        for i in 0..<totalCount {
+            onProgressUpdate(i + 1, totalCount)
+            let transText = parsedParagraphs[i] ?? updated.paragraphs[i].original
+
+            // 逐字平滑打字流出（10ms/字），每一字立刻驱动界面更新
+            for char in transText {
+                try? await Task.sleep(nanoseconds: 10_000_000)
+                onParagraphChunk(i, String(char))
+            }
+
+            updated.paragraphs[i].translated = transText
+            updated.paragraphs[i].isLoading = false
+            onParagraphComplete(i, transText)
+
+            // 每段打完后停顿 80ms，节奏清晰可读
+            try? await Task.sleep(nanoseconds: 80_000_000)
+        }
+
+        let summaryPrompt = """
+        请根据以下邮件生成 JSON 格式摘要与回复建议：
+        发件人: \(message.sender)
+        主题: \(message.subject)
+        正文: \(message.paragraphs.prefix(4).map { $0.original }.joined(separator: "\n"))
+
+        输出格式:
+        {"summary": "...", "actionItems": [...], "replySuggestions": [{"tone": "...", "text": "..."}]}
+        """
+        if let summaryOut = try? await executeAGyCommand(
+            prompt: summaryPrompt,
+            model: config.modelName.isEmpty ? nil : config.modelName,
+            customExecutable: config.agyPath.isEmpty ? nil : config.agyPath
+        ) {
+            let clean = Self.extractJSONString(from: summaryOut)
+            if let data = clean.data(using: .utf8),
+               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                updated.summary = json["summary"] as? String
+                updated.actionItems = (json["actionItems"] as? [String]) ?? []
+                if let rawSugg = json["replySuggestions"] as? [[String: String]] {
+                    updated.replySuggestions = rawSugg.compactMap {
+                        guard let tone = $0["tone"], let text = $0["text"] else { return nil }
+                        return ReplySuggestion(tone: tone, text: text)
+                    }
+                }
+                onSummaryUpdate(updated.summary, updated.actionItems, updated.replySuggestions)
+            }
+        }
+
+        MailCacheService.shared.set(key: cacheKey, message: updated, targetLang: targetLang)
+        return updated
+    }
+
+    private static func extractJSONString(from rawText: String) -> String {
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let startRange = trimmed.range(of: "```json"),
+           let endRange = trimmed.range(of: "```", range: startRange.upperBound..<trimmed.endIndex) {
+            return trimmed[startRange.upperBound..<endRange.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+        } else if let startRange = trimmed.range(of: "```"),
+                  let endRange = trimmed.range(of: "```", range: startRange.upperBound..<trimmed.endIndex) {
+            return trimmed[startRange.upperBound..<endRange.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let firstBrace = trimmed.firstIndex(of: "{"),
+           let lastBrace = trimmed.lastIndex(of: "}"),
+           firstBrace < lastBrace {
+            return String(trimmed[firstBrace...lastBrace])
+        }
+        return trimmed
+    }
+
+    public func executeAGyCommand(
+        prompt: String,
+        model: String?,
+        customExecutable: String?
+    ) async throws -> String {
+        let fileManager = FileManager.default
+        let executablePath: String
+
+        if let custom = customExecutable, !custom.trimmingCharacters(in: .whitespaces).isEmpty {
+            executablePath = (custom as NSString).expandingTildeInPath
+        } else if let detected = AppSettings.detectLocalAGyPath() {
+            executablePath = detected
+        } else {
+            executablePath = "agy"
+        }
+
+        if executablePath != "agy" && !fileManager.isExecutableFile(atPath: executablePath) {
+            throw NSError(
+                domain: "TranslationService",
+                code: -2,
+                userInfo: [NSLocalizedDescriptionKey: "在路径 '\(executablePath)' 未找到可执行的 agy CLI 工具，请检查安装或偏好设置中的路径。"]
+            )
+        }
+
+        var arguments = [
+            "-p", prompt,
+            "--output-format", "json",
+            "--dangerously-skip-permissions",
+            "--disable-slash-commands"
+        ]
+
+        if let model = model, !model.trimmingCharacters(in: .whitespaces).isEmpty {
+            arguments.append(contentsOf: ["--model", model])
+        }
+
+        return try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let process = Process()
+                let stdoutPipe = Pipe()
+                let stderrPipe = Pipe()
+
+                if executablePath.contains("/") {
+                    process.executableURL = URL(fileURLWithPath: executablePath)
+                } else {
+                    process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+                    arguments = [executablePath] + arguments
+                }
+
+                process.arguments = arguments
+                process.standardOutput = stdoutPipe
+                process.standardError = stderrPipe
+
+                var env = ProcessInfo.processInfo.environment
+                let home = env["HOME"] ?? ("~" as NSString).expandingTildeInPath
+                let searchPaths = [
+                    "\(home)/.local/bin",
+                    "/opt/homebrew/bin",
+                    "/usr/local/bin",
+                    "/usr/bin",
+                    "/bin",
+                    "/usr/sbin",
+                    "/sbin"
+                ]
+                let currentPath = env["PATH"] ?? ""
+                env["PATH"] = (searchPaths + [currentPath]).joined(separator: ":")
+                process.environment = env
+
+                do {
+                    try process.run()
+                } catch {
+                    continuation.resume(throwing: NSError(
+                        domain: "TranslationService",
+                        code: -3,
+                        userInfo: [NSLocalizedDescriptionKey: "启动 AGy CLI 失败: \(error.localizedDescription)"]
+                    ))
+                    return
+                }
+
+                let stdoutData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+                let stderrData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+                process.waitUntilExit()
+
+                let stdoutString = String(data: stdoutData, encoding: .utf8) ?? ""
+                let stderrString = String(data: stderrData, encoding: .utf8) ?? ""
+
+                if process.terminationStatus != 0 {
+                    let errMessage = stderrString.isEmpty ? stdoutString : stderrString
+                    continuation.resume(throwing: NSError(
+                        domain: "TranslationService",
+                        code: Int(process.terminationStatus),
+                        userInfo: [NSLocalizedDescriptionKey: "AGy CLI 执行异常 (退出码 \(process.terminationStatus)): \(errMessage)"]
+                    ))
+                    return
+                }
+
+                struct AGyJSONOutput: Decodable {
+                    let conversation_id: String?
+                    let status: String?
+                    let response: String?
+                    let error: String?
+                }
+
+                if let jsonData = stdoutString.data(using: .utf8),
+                   let agyResult = try? JSONDecoder().decode(AGyJSONOutput.self, from: jsonData) {
+                    if let err = agyResult.error, !err.isEmpty {
+                        continuation.resume(throwing: NSError(
+                            domain: "TranslationService",
+                            code: -4,
+                            userInfo: [NSLocalizedDescriptionKey: "AGy 报告错误: \(err)"]
+                        ))
+                        return
+                    }
+                    if let response = agyResult.response, !response.isEmpty {
+                        continuation.resume(returning: response)
+                        return
+                    }
+                }
+
+                if !stdoutString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    continuation.resume(returning: stdoutString)
+                } else {
+                    continuation.resume(throwing: NSError(
+                        domain: "TranslationService",
+                        code: -5,
+                        userInfo: [NSLocalizedDescriptionKey: "AGy CLI 输出了空内容。stderr: \(stderrString)"]
+                    ))
+                }
+            }
+        }
     }
 }

@@ -8,6 +8,11 @@ APP_NAME="MailTranslatorHUD"
 BUILD_DIR="$PROJECT_DIR/.build/release"
 APP_BUNDLE="$PROJECT_DIR/$APP_NAME.app"
 
+# 自动适配与修复 macOS CommandLineTools SDK 环境
+if [ -z "$SDKROOT" ] && [ -d "/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk" ]; then
+    export SDKROOT="/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk"
+fi
+
 echo "🔨 正在编译 Swift Release 二进制..."
 swift build -c release
 

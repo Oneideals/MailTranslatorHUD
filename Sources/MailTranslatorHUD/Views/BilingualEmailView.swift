@@ -35,7 +35,7 @@ struct BilingualEmailView: View {
 
             // 滚动内容区
             ScrollView {
-                LazyVStack(spacing: 12) {
+                LazyVStack(spacing: 14) {
                     ForEach(Array(paragraphs.enumerated()), id: \.element.id) { index, para in
                         ParagraphCardView(
                             index: index,
@@ -50,6 +50,7 @@ struct BilingualEmailView: View {
                                 }
                             }
                         )
+                        .id("\(para.id.uuidString)_\(para.translated?.count ?? 0)_\(para.isLoading ? 1 : 0)")
                     }
                 }
                 .padding(14)
@@ -83,54 +84,94 @@ private struct ParagraphCardView: View {
     @State private var isHovering: Bool = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 8) {
             // 原文 (双语模式下显示)
             if isBilingual {
-                Text(paragraph.original)
-                    .font(.system(size: 12))
-                    .foregroundColor(.secondary)
-                    .lineSpacing(2)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 6) {
+                        Text("原文")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundColor(.secondary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(
+                                RoundedRectangle(cornerRadius: 3.5)
+                                    .fill(Color.secondary.opacity(0.12))
+                            )
+
+                        Text("#\(index + 1)")
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .foregroundColor(.secondary.opacity(0.6))
+
+                        Spacer()
+                    }
+
+                    Text(paragraph.original)
+                        .font(.system(size: 12.5))
+                        .foregroundColor(.secondary)
+                        .lineSpacing(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
 
                 Divider()
-                    .padding(.vertical, 2)
+                    .opacity(0.4)
+                    .padding(.vertical, 1)
             }
 
             // 译文部分
-            if let translated = paragraph.translated {
-                Text(translated)
-                    .font(.system(size: 13, weight: .regular))
-                    .foregroundColor(.primary)
-                    .lineSpacing(3)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
-            } else if paragraph.isLoading {
-                HStack(spacing: 6) {
-                    ProgressView()
-                        .controlSize(.small)
-                    Text("翻译中...")
-                        .font(.system(size: 12))
-                        .foregroundColor(.secondary)
+            VStack(alignment: .leading, spacing: 5) {
+                if isBilingual {
+                    HStack(spacing: 6) {
+                        Text("译文")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundColor(.accentColor)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(
+                                RoundedRectangle(cornerRadius: 3.5)
+                                    .fill(Color.accentColor.opacity(0.12))
+                            )
+
+                        Spacer()
+                    }
                 }
-            } else {
-                Text(paragraph.original)
-                    .font(.system(size: 13))
-                    .foregroundColor(.primary)
-                    .lineSpacing(3)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
+
+                if let translated = paragraph.translated, !translated.isEmpty {
+                    HStack(alignment: .bottom, spacing: 3) {
+                        Text(translated)
+                            .font(.system(size: 13.5, weight: .regular))
+                            .foregroundColor(.primary)
+                            .lineSpacing(4)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+
+                        if paragraph.isLoading {
+                            TypingCursorView()
+                        }
+                    }
+                } else if paragraph.isLoading {
+                    ParagraphSkeletonView()
+                } else {
+                    Text(paragraph.original)
+                        .font(.system(size: 13.5))
+                        .foregroundColor(.primary)
+                        .lineSpacing(4)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
             }
         }
-        .padding(12)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            RoundedRectangle(cornerRadius: 8)
-                .fill(Color(NSColor.controlBackgroundColor).opacity(0.6))
+            RoundedRectangle(cornerRadius: 9)
+                .fill(Color(NSColor.controlBackgroundColor).opacity(0.72))
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 8)
-                .stroke(isHovering ? Color.accentColor.opacity(0.25) : Color.primary.opacity(0.06), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 9)
+                .stroke(isHovering ? Color.accentColor.opacity(0.35) : Color.primary.opacity(0.06), lineWidth: 1)
         )
         // 使用独立的右上角悬浮层 (Overlay)，不占用卡片文本水平流，彻底避免挤占文字导致换行抖动
         .overlay(alignment: .topTrailing) {
@@ -163,3 +204,73 @@ private struct ParagraphCardView: View {
         }
     }
 }
+
+private struct ParagraphSkeletonView: View {
+    @State private var isAnimating: Bool = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 6) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("AI 正在实时翻译此段...")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundColor(.accentColor.opacity(0.85))
+            }
+            .padding(.bottom, 2)
+
+            RoundedRectangle(cornerRadius: 3.5)
+                .fill(
+                    LinearGradient(
+                        colors: [
+                            Color.secondary.opacity(0.12),
+                            Color.secondary.opacity(0.24),
+                            Color.secondary.opacity(0.12)
+                        ],
+                        startPoint: isAnimating ? .leading : .trailing,
+                        endPoint: isAnimating ? .trailing : .leading
+                    )
+                )
+                .frame(maxWidth: .infinity)
+                .frame(height: 12)
+
+            RoundedRectangle(cornerRadius: 3.5)
+                .fill(
+                    LinearGradient(
+                        colors: [
+                            Color.secondary.opacity(0.10),
+                            Color.secondary.opacity(0.20),
+                            Color.secondary.opacity(0.10)
+                        ],
+                        startPoint: isAnimating ? .leading : .trailing,
+                        endPoint: isAnimating ? .trailing : .leading
+                    )
+                )
+                .frame(width: 180, height: 12)
+        }
+        .padding(.vertical, 3)
+        .onAppear {
+            withAnimation(.easeInOut(duration: 1.2).repeatForever(autoreverses: true)) {
+                isAnimating = true
+            }
+        }
+    }
+}
+
+private struct TypingCursorView: View {
+    @State private var isVisible: Bool = true
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: 1)
+            .fill(Color.accentColor)
+            .frame(width: 2, height: 13)
+            .opacity(isVisible ? 0.9 : 0.15)
+            .animation(.easeInOut(duration: 0.45).repeatForever(autoreverses: true), value: isVisible)
+            .onAppear {
+                isVisible = false
+            }
+            .padding(.bottom, 2)
+    }
+}
+
+

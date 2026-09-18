@@ -1,11 +1,319 @@
 import SwiftUI
 
+@MainActor
+public final class HUDViewModel: ObservableObject {
+    @Published public var email: EmailMessage? = nil
+    @Published public var status: TranslationStatus = .idle
+    @Published public var displayMode: ViewDisplayMode = .bilingual
+    @Published public var showingSettings: Bool = false
+    @Published public var currentTranslatingIndex: Int = 0
+    @Published public var totalParagraphsCount: Int = 0
+
+    private var currentTranslationTask: Task<Void, Never>? = nil
+
+    public init() {}
+
+    public var statusIndicatorColor: Color {
+        switch status {
+        case .idle: return .secondary
+        case .waitingForSelection: return .blue
+        case .loadingMail, .translating: return .orange
+        case .success: return .green
+        case .error: return .red
+        }
+    }
+
+    /// 左下角极简读数文案
+    public var statusReadingText: String {
+        switch status {
+        case .idle:
+            return "就绪"
+        case .waitingForSelection:
+            return "请在 Apple Mail 中选择一封邮件"
+        case .loadingMail:
+            return "正在读取邮件内容..."
+        case .translating:
+            if totalParagraphsCount > 0 {
+                let pct = min(99, max(5, Int((Double(currentTranslatingIndex) / Double(totalParagraphsCount)) * 100)))
+                return "正在翻译第 \(currentTranslatingIndex)/\(totalParagraphsCount) 段 (\(pct)%)"
+            } else {
+                return "正在连接翻译引擎..."
+            }
+        case .success:
+            let count = email?.paragraphs.count ?? totalParagraphsCount
+            return count > 0 ? "全部 \(count) 段翻译就绪 (100%)" : "翻译就绪"
+        case .error(let msg):
+            return "错误: \(msg)"
+        }
+    }
+
+    /// 当前前台聚焦展示的邮件唯一 Session 令牌（每一次用户切换邮件，该 Token 立即更新）
+    private var activeSessionId: UUID = UUID()
+    /// 当前前台所聚焦展示的邮件真实 ID
+    private var activeMailId: String? = nil
+
+    public func triggerTranslation(settings: AppSettings) {
+        let sessionToken = UUID()
+        self.activeSessionId = sessionToken
+
+        currentTranslationTask?.cancel()
+        status = .loadingMail
+        currentTranslatingIndex = 0
+        totalParagraphsCount = 0
+
+        let config = settings.toConfig()
+        let targetLang = settings.targetLanguage
+
+        currentTranslationTask = Task { [weak self] in
+            guard let self = self else { return }
+            do {
+                let rawData = try MailScriptService.shared.fetchSelectedMail()
+
+                // 若在获取邮件期间用户已切换到其他邮件，立即中止前台渲染
+                guard self.activeSessionId == sessionToken else { return }
+
+                self.activeMailId = rawData.id
+                var paragraphs = TranslationService.shared.splitIntoParagraphs(text: rawData.content)
+                for i in 0..<paragraphs.count {
+                    paragraphs[i].isLoading = true
+                }
+
+                var workingMail = EmailMessage(
+                    id: rawData.id,
+                    subject: rawData.subject,
+                    sender: rawData.sender,
+                    date: rawData.date,
+                    rawContent: rawData.content,
+                    paragraphs: paragraphs,
+                    isSummaryLoading: true
+                )
+
+                // 立即秒显原文与发件人，消除等待！
+                self.email = workingMail
+                self.totalParagraphsCount = paragraphs.count
+                self.currentTranslatingIndex = 1
+                self.status = .translating(progress: 0.05)
+
+                let finalResult = try await TranslationService.shared.translateEmailSegmentStreaming(
+                    message: workingMail,
+                    targetLang: targetLang,
+                    config: config,
+                    onParagraphChunk: { [weak self] index, chunk in
+                        Task { @MainActor [weak self] in
+                            guard let self = self else { return }
+                            if index < workingMail.paragraphs.count {
+                                let prev = workingMail.paragraphs[index].translated ?? ""
+                                workingMail.paragraphs[index].translated = prev + chunk
+                                workingMail.paragraphs[index].isLoading = true
+                            }
+
+                            // 严格隔离：仅当前台仍停留在此邮件时才驱动 UI 刷新，杜绝横跳！
+                            if self.activeSessionId == sessionToken && self.activeMailId == rawData.id {
+                                if var cur = self.email, index < cur.paragraphs.count {
+                                    cur.paragraphs[index].translated = workingMail.paragraphs[index].translated
+                                    cur.paragraphs[index].isLoading = true
+                                    self.email = cur
+                                } else {
+                                    self.email = workingMail
+                                }
+                            }
+                        }
+                    },
+                    onParagraphComplete: { [weak self] index, fullText in
+                        Task { @MainActor [weak self] in
+                            guard let self = self else { return }
+                            if index < workingMail.paragraphs.count {
+                                workingMail.paragraphs[index].translated = fullText
+                                workingMail.paragraphs[index].isLoading = false
+                            }
+
+                            // 核心收益：后台即使被切走也静默写回缓存，等用户切回瞬间秒开！
+                            let cacheKey = MailCacheService.makeCacheKey(mailId: rawData.id, content: rawData.content, targetLang: targetLang)
+                            MailCacheService.shared.set(key: cacheKey, message: workingMail, targetLang: targetLang)
+
+                            if self.activeSessionId == sessionToken && self.activeMailId == rawData.id {
+                                if var cur = self.email, index < cur.paragraphs.count {
+                                    cur.paragraphs[index].translated = fullText
+                                    cur.paragraphs[index].isLoading = false
+                                    self.email = cur
+                                } else {
+                                    self.email = workingMail
+                                }
+                            }
+                        }
+                    },
+                    onProgressUpdate: { [weak self] current, total in
+                        Task { @MainActor [weak self] in
+                            guard let self = self else { return }
+                            if self.activeSessionId == sessionToken && self.activeMailId == rawData.id {
+                                self.currentTranslatingIndex = current
+                                self.totalParagraphsCount = total
+                                let pct = total > 0 ? Double(current) / Double(total) : 1.0
+                                self.status = .translating(progress: min(0.99, max(0.05, pct)))
+                            }
+                        }
+                    },
+                    onSummaryUpdate: { [weak self] summary, actions, suggestions in
+                        Task { @MainActor [weak self] in
+                            guard let self = self else { return }
+                            workingMail.summary = summary
+                            workingMail.actionItems = actions
+                            workingMail.replySuggestions = suggestions
+                            workingMail.isSummaryLoading = false
+
+                            let cacheKey = MailCacheService.makeCacheKey(mailId: rawData.id, content: rawData.content, targetLang: targetLang)
+                            MailCacheService.shared.set(key: cacheKey, message: workingMail, targetLang: targetLang)
+
+                            if self.activeSessionId == sessionToken && self.activeMailId == rawData.id {
+                                self.email = workingMail
+                            }
+                        }
+                    }
+                )
+
+                let cacheKey = MailCacheService.makeCacheKey(mailId: rawData.id, content: rawData.content, targetLang: targetLang)
+                MailCacheService.shared.set(key: cacheKey, message: finalResult, targetLang: targetLang)
+
+                if self.activeSessionId == sessionToken && self.activeMailId == rawData.id {
+                    self.email = finalResult
+                    self.status = .success
+                }
+            } catch is CancellationError {
+                // 保持静默
+            } catch MailScriptError.noSelection {
+                if self.activeSessionId == sessionToken {
+                    self.email = nil
+                    self.status = .waitingForSelection
+                }
+            } catch {
+                if self.activeSessionId == sessionToken {
+                    self.status = .error(error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    public func retranslateCurrentMail(settings: AppSettings) {
+        guard var current = email else { return }
+        let sessionToken = UUID()
+        self.activeSessionId = sessionToken
+
+        currentTranslationTask?.cancel()
+
+        for i in 0..<current.paragraphs.count {
+            current.paragraphs[i].isLoading = true
+            current.paragraphs[i].translated = nil
+        }
+        current.isSummaryLoading = true
+        self.email = current
+        self.totalParagraphsCount = current.paragraphs.count
+        self.currentTranslatingIndex = 1
+        self.status = .translating(progress: 0.05)
+
+        let config = settings.toConfig()
+        let targetLang = settings.targetLanguage
+        let targetMailId = current.id
+        let targetContent = current.rawContent
+
+        currentTranslationTask = Task { [weak self] in
+            guard let self = self else { return }
+            do {
+                let finalResult = try await TranslationService.shared.translateEmailSegmentStreaming(
+                    message: current,
+                    targetLang: targetLang,
+                    config: config,
+                    onParagraphChunk: { [weak self] index, chunk in
+                        Task { @MainActor [weak self] in
+                            guard let self = self else { return }
+                            if index < current.paragraphs.count {
+                                let prev = current.paragraphs[index].translated ?? ""
+                                current.paragraphs[index].translated = prev + chunk
+                                current.paragraphs[index].isLoading = true
+                            }
+
+                            if self.activeSessionId == sessionToken && self.activeMailId == targetMailId {
+                                if var cur = self.email, index < cur.paragraphs.count {
+                                    cur.paragraphs[index].translated = current.paragraphs[index].translated
+                                    cur.paragraphs[index].isLoading = true
+                                    self.email = cur
+                                } else {
+                                    self.email = current
+                                }
+                            }
+                        }
+                    },
+                    onParagraphComplete: { [weak self] index, fullText in
+                        Task { @MainActor [weak self] in
+                            guard let self = self else { return }
+                            if index < current.paragraphs.count {
+                                current.paragraphs[index].translated = fullText
+                                current.paragraphs[index].isLoading = false
+                            }
+
+                            let cacheKey = MailCacheService.makeCacheKey(mailId: targetMailId, content: targetContent, targetLang: targetLang)
+                            MailCacheService.shared.set(key: cacheKey, message: current, targetLang: targetLang)
+
+                            if self.activeSessionId == sessionToken && self.activeMailId == targetMailId {
+                                if var cur = self.email, index < cur.paragraphs.count {
+                                    cur.paragraphs[index].translated = fullText
+                                    cur.paragraphs[index].isLoading = false
+                                    self.email = cur
+                                } else {
+                                    self.email = current
+                                }
+                            }
+                        }
+                    },
+                    onProgressUpdate: { [weak self] currentIdx, total in
+                        Task { @MainActor [weak self] in
+                            guard let self = self else { return }
+                            if self.activeSessionId == sessionToken && self.activeMailId == targetMailId {
+                                self.currentTranslatingIndex = currentIdx
+                                self.totalParagraphsCount = total
+                                let pct = total > 0 ? Double(currentIdx) / Double(total) : 1.0
+                                self.status = .translating(progress: min(0.99, max(0.05, pct)))
+                            }
+                        }
+                    },
+                    onSummaryUpdate: { [weak self] summary, actions, suggestions in
+                        Task { @MainActor [weak self] in
+                            guard let self = self else { return }
+                            current.summary = summary
+                            current.actionItems = actions
+                            current.replySuggestions = suggestions
+                            current.isSummaryLoading = false
+
+                            let cacheKey = MailCacheService.makeCacheKey(mailId: targetMailId, content: targetContent, targetLang: targetLang)
+                            MailCacheService.shared.set(key: cacheKey, message: current, targetLang: targetLang)
+
+                            if self.activeSessionId == sessionToken && self.activeMailId == targetMailId {
+                                self.email = current
+                            }
+                        }
+                    }
+                )
+
+                let cacheKey = MailCacheService.makeCacheKey(mailId: targetMailId, content: targetContent, targetLang: targetLang)
+                MailCacheService.shared.set(key: cacheKey, message: finalResult, targetLang: targetLang)
+
+                if self.activeSessionId == sessionToken && self.activeMailId == targetMailId {
+                    self.email = finalResult
+                    self.status = .success
+                }
+            } catch is CancellationError {
+                // 保持静默
+            } catch {
+                if self.activeSessionId == sessionToken {
+                    self.status = .error(error.localizedDescription)
+                }
+            }
+        }
+    }
+}
+
 public struct HUDContentView: View {
     @StateObject private var settings = AppSettings.shared
-    @State private var email: EmailMessage? = nil
-    @State private var status: TranslationStatus = .idle
-    @State private var displayMode: ViewDisplayMode = .bilingual
-    @State private var showingSettings: Bool = false
+    @StateObject private var viewModel = HUDViewModel()
 
     public init() {}
 
@@ -13,11 +321,11 @@ public struct HUDContentView: View {
         VStack(spacing: 0) {
             // 顶部导航与邮件信息栏
             EmailHeaderView(
-                email: email,
-                displayMode: $displayMode,
+                email: viewModel.email,
+                displayMode: $viewModel.displayMode,
                 settings: settings,
                 onRefresh: {
-                    triggerTranslation()
+                    viewModel.triggerTranslation(settings: settings)
                 },
                 onClose: {
                     HUDWindowManager.shared.hide()
@@ -26,75 +334,85 @@ public struct HUDContentView: View {
 
             Divider()
 
-            // 核心内容区
+            // 核心内容区（邮件无论是在流式翻译还是已完成，永远直接呈现双语卡片，零遮挡）
             ZStack {
-                switch status {
-                case .loadingMail, .translating:
-                    LoadingStateView(status: status)
-                case .error(let message):
-                    ErrorStateView(errorMessage: message, onRetry: triggerTranslation)
-                case .idle:
-                    if email == nil {
-                        EmptyStateView(onTrigger: triggerTranslation)
-                    } else {
-                        renderMainContent()
-                    }
-                case .success:
+                if let _ = viewModel.email {
                     renderMainContent()
+                } else {
+                    switch viewModel.status {
+                    case .loadingMail, .translating:
+                        VStack(spacing: 12) {
+                            ProgressView()
+                                .controlSize(.regular)
+                            Text("正在读取邮件内容...")
+                                .font(.system(size: 13))
+                                .foregroundColor(.secondary)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    case .waitingForSelection:
+                        WaitingForSelectionView(onManualRetry: {
+                            viewModel.triggerTranslation(settings: settings)
+                        })
+                    case .error(let message):
+                        ErrorStateView(errorMessage: message, onRetry: {
+                            viewModel.triggerTranslation(settings: settings)
+                        })
+                    case .idle, .success:
+                        EmptyStateView(onTrigger: {
+                            viewModel.triggerTranslation(settings: settings)
+                        })
+                    }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             Divider()
 
-            // 底部状态栏
-            HStack {
+            // 底部状态栏：左下角清爽单行读数，彻底告别繁复大进度条
+            HStack(spacing: 8) {
                 Circle()
-                    .fill(statusIndicatorColor)
+                    .fill(viewModel.statusIndicatorColor)
                     .frame(width: 7, height: 7)
 
-                Text(status.message)
-                    .font(.system(size: 11))
+                Text(viewModel.statusReadingText)
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
                     .foregroundColor(.secondary)
 
                 Spacer()
 
-                if let count = email?.paragraphs.count, count > 0 {
-                    Text("\(count) 个段落")
-                        .font(.system(size: 10))
-                        .foregroundColor(.secondary)
-                }
-
-                Button(action: { showingSettings = true }) {
+                Button(action: { viewModel.showingSettings = true }) {
                     Image(systemName: "gearshape")
                         .font(.system(size: 11))
                 }
                 .buttonStyle(.plain)
                 .help("偏好设置")
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 7)
             .background(Color(NSColor.windowBackgroundColor).opacity(0.6))
         }
         .frame(minWidth: 420, minHeight: 520)
         .background(VisualEffectBlur(material: .sidebar, blendingMode: .behindWindow))
-        .sheet(isPresented: $showingSettings) {
+        .sheet(isPresented: $viewModel.showingSettings) {
             SettingsView(settings: settings)
         }
         .onAppear {
-            triggerTranslation()
+            viewModel.triggerTranslation(settings: settings)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .mailSelectionDidChange)) { _ in
+            viewModel.triggerTranslation(settings: settings)
         }
         .onChange(of: settings.targetLanguage) { _, _ in
-            if email != nil {
-                retranslateCurrentMail()
+            if viewModel.email != nil {
+                viewModel.retranslateCurrentMail(settings: settings)
             }
         }
     }
 
     @ViewBuilder
     private func renderMainContent() -> some View {
-        if let msg = email {
-            switch displayMode {
+        if let msg = viewModel.email {
+            switch viewModel.displayMode {
             case .bilingual:
                 BilingualEmailView(paragraphs: msg.paragraphs, isBilingual: true)
             case .translatedOnly:
@@ -107,83 +425,9 @@ public struct HUDContentView: View {
                 )
             }
         } else {
-            EmptyStateView(onTrigger: triggerTranslation)
-        }
-    }
-
-    private var statusIndicatorColor: Color {
-        switch status {
-        case .idle: return .secondary
-        case .loadingMail, .translating: return .orange
-        case .success: return .green
-        case .error: return .red
-        }
-    }
-
-    // MARK: - 业务逻辑
-    public func triggerTranslation() {
-        status = .loadingMail
-        let config = settings.toConfig()
-        let targetLang = settings.targetLanguage
-
-        Task {
-            do {
-                let rawData = try MailScriptService.shared.fetchSelectedMail()
-
-                let paragraphs = TranslationService.shared.splitIntoParagraphs(text: rawData.content)
-                var newEmail = EmailMessage(
-                    subject: rawData.subject,
-                    sender: rawData.sender,
-                    date: rawData.date,
-                    rawContent: rawData.content,
-                    paragraphs: paragraphs
-                )
-
-                await MainActor.run {
-                    self.email = newEmail
-                    self.status = .translating(progress: 0.1)
-                }
-
-                let result = try await TranslationService.shared.translateEmail(
-                    message: newEmail,
-                    targetLang: targetLang,
-                    config: config
-                )
-
-                await MainActor.run {
-                    self.email = result
-                    self.status = .success
-                }
-            } catch {
-                await MainActor.run {
-                    self.status = .error(error.localizedDescription)
-                }
-            }
-        }
-    }
-
-    private func retranslateCurrentMail() {
-        guard let current = email else { return }
-        status = .translating(progress: 0.1)
-        let config = settings.toConfig()
-        let targetLang = settings.targetLanguage
-
-        Task {
-            do {
-                let result = try await TranslationService.shared.translateEmail(
-                    message: current,
-                    targetLang: targetLang,
-                    config: config
-                )
-                await MainActor.run {
-                    self.email = result
-                    self.status = .success
-                }
-            } catch {
-                await MainActor.run {
-                    self.status = .error(error.localizedDescription)
-                }
-            }
+            EmptyStateView(onTrigger: {
+                viewModel.triggerTranslation(settings: settings)
+            })
         }
     }
 }
@@ -221,39 +465,43 @@ private struct EmptyStateView: View {
     }
 }
 
-private struct LoadingStateView: View {
-    let status: TranslationStatus
-    @State private var elapsedSeconds: Int = 0
-    @State private var timer: Timer? = nil
+private struct WaitingForSelectionView: View {
+    let onManualRetry: () -> Void
 
     var body: some View {
-        VStack(spacing: 14) {
-            ProgressView()
-                .scaleEffect(1.2)
+        VStack(spacing: 16) {
+            ZStack {
+                Circle()
+                    .fill(Color.blue.opacity(0.12))
+                    .frame(width: 64, height: 64)
+                Image(systemName: "envelope.badge.shield.half.filled")
+                    .font(.system(size: 30))
+                    .foregroundColor(.blue)
+            }
 
-            VStack(spacing: 4) {
-                Text(status.message)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundColor(.primary)
+            VStack(spacing: 6) {
+                Text("等待选择邮件")
+                    .font(.system(size: 15, weight: .semibold))
 
-                if elapsedSeconds > 2 {
-                    Text("已耗时 \(elapsedSeconds) 秒\(elapsedSeconds > 15 ? " · AI 正在进行深度推理与翻译..." : "")")
-                        .font(.system(size: 11))
-                        .foregroundColor(.secondary)
+                Text("请在 Apple Mail 邮件列表中点击选择一封邮件\n浮窗将自动感应并即刻逐段翻译")
+                    .font(.system(size: 12))
+                    .multilineTextAlignment(.center)
+                    .foregroundColor(.secondary)
+                    .lineSpacing(3)
+                    .padding(.horizontal, 28)
+            }
+
+            Button(action: onManualRetry) {
+                HStack(spacing: 5) {
+                    Image(systemName: "arrow.clockwise")
+                    Text("重新检测 (Retry)")
                 }
             }
+            .buttonStyle(.bordered)
+            .controlSize(.regular)
+            .padding(.top, 4)
         }
         .padding()
-        .onAppear {
-            elapsedSeconds = 0
-            timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { _ in
-                elapsedSeconds += 1
-            }
-        }
-        .onDisappear {
-            timer?.invalidate()
-            timer = nil
-        }
     }
 }
 

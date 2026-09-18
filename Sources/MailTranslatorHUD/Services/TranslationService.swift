@@ -1,4 +1,5 @@
 import Foundation
+import NaturalLanguage
 
 public final class TranslationService: Sendable {
     public static let shared = TranslationService()
@@ -10,6 +11,54 @@ public final class TranslationService: Sendable {
         config.timeoutIntervalForRequest = 180
         config.timeoutIntervalForResource = 300
         self.customSession = URLSession(configuration: config)
+    }
+
+    /// 智能检测文本是否为中文（排除日文假名与韩文，结合 CJK 汉字密度与系统级 NLP 语言识别）
+    public static func isChineseText(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+
+        let sample = String(trimmed.prefix(2000))
+        var cjkCount = 0
+        var validCharCount = 0
+
+        for scalar in sample.unicodeScalars {
+            // 排除假名 (日文 Hiragana 0x3040...0x309F, Katakana 0x30A0...0x30FF)
+            if (0x3040...0x309F).contains(scalar.value) || (0x30A0...0x30FF).contains(scalar.value) {
+                return false
+            }
+            // 排除韩文 (Hangul Syllables 0xAC00...0xD7AF, Jamo 0x1100...0x11FF)
+            if (0xAC00...0xD7AF).contains(scalar.value) || (0x1100...0x11FF).contains(scalar.value) {
+                return false
+            }
+
+            if CharacterSet.whitespacesAndNewlines.contains(scalar) { continue }
+            validCharCount += 1
+
+            // 汉字范围: 常用汉字 0x4E00...0x9FFF, 扩展A 0x3400...0x4DBF, 扩展B 0x20000...0x2A6DF
+            if (0x4E00...0x9FFF).contains(scalar.value) ||
+               (0x3400...0x4DBF).contains(scalar.value) ||
+               (0x20000...0x2A6DF).contains(scalar.value) {
+                cjkCount += 1
+            }
+        }
+
+        guard validCharCount > 0 else { return false }
+        let cjkRatio = Double(cjkCount) / Double(validCharCount)
+
+        // 汉字比例超过 18% 判定为中文
+        if cjkRatio >= 0.18 {
+            return true
+        }
+
+        // 双重核验：调用 Apple 系统级 NaturalLanguage 框架
+        let recognizer = NLLanguageRecognizer()
+        recognizer.processString(sample)
+        if let dominant = recognizer.dominantLanguage {
+            return dominant == .simplifiedChinese || dominant == .traditionalChinese
+        }
+
+        return false
     }
 
     // MARK: - 文本智能清洗与段落分段（含免责声明剪枝）

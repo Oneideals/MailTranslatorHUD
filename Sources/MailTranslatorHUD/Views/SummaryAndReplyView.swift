@@ -18,7 +18,7 @@ struct SummaryAndReplyView: View {
                         .font(.system(size: 12, weight: .bold))
                         .foregroundColor(.purple)
 
-                    Text(summary ?? "正在生成内容摘要...")
+                    Text(summary ?? "当前邮件为中文原文，无需翻译。如需提炼摘要与回复建议，可点击右上角「刷新」生成。")
                         .font(.system(size: 13))
                         .foregroundColor(.primary)
                         .lineSpacing(3)

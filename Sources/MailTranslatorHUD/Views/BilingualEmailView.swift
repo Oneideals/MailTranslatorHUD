@@ -9,9 +9,11 @@ struct BilingualEmailView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // 工具条：快捷复制整篇译文
+            // 工具条：快捷复制整篇正文/译文
+            let isAllUntranslatedOrSame = !paragraphs.isEmpty && paragraphs.allSatisfy { ($0.translated == nil || $0.translated == $0.original) && !$0.isLoading }
+
             HStack {
-                Text(isBilingual ? "逐段双语对照 (\(paragraphs.count) 段)" : "译文正文")
+                Text(isAllUntranslatedOrSame ? "中文正文 (\(paragraphs.count) 段 · 免翻译)" : (isBilingual ? "逐段双语对照 (\(paragraphs.count) 段)" : "译文正文"))
                     .font(.system(size: 11, weight: .medium))
                     .foregroundColor(.secondary)
 
@@ -20,7 +22,7 @@ struct BilingualEmailView: View {
                 Button(action: copyAllTranslations) {
                     HStack(spacing: 4) {
                         Image(systemName: hasCopiedAll ? "checkmark" : "doc.on.doc")
-                        Text(hasCopiedAll ? "已复制全文" : "复制全部译文")
+                        Text(hasCopiedAll ? "已复制全文" : (isAllUntranslatedOrSame ? "复制全部正文" : "复制全部译文"))
                     }
                     .font(.system(size: 11))
                 }
@@ -84,9 +86,11 @@ private struct ParagraphCardView: View {
     @State private var isHovering: Bool = false
 
     var body: some View {
+        let isUntranslatedOrSame = (paragraph.translated == nil || paragraph.translated == paragraph.original) && !paragraph.isLoading
+
         VStack(alignment: .leading, spacing: 8) {
-            // 原文 (双语模式下显示)
-            if isBilingual {
+            // 原文 (仅在双语模式且确实存在不同译文时显示，中文免翻译时自动收拢为单栏正文)
+            if isBilingual && !isUntranslatedOrSame {
                 VStack(alignment: .leading, spacing: 5) {
                     HStack(spacing: 6) {
                         Text("原文")
@@ -119,9 +123,9 @@ private struct ParagraphCardView: View {
                     .padding(.vertical, 1)
             }
 
-            // 译文部分
+            // 译文/正文部分
             VStack(alignment: .leading, spacing: 5) {
-                if isBilingual {
+                if isBilingual && !isUntranslatedOrSame {
                     HStack(spacing: 6) {
                         Text("译文")
                             .font(.system(size: 9.5, weight: .bold))
@@ -132,6 +136,24 @@ private struct ParagraphCardView: View {
                                 RoundedRectangle(cornerRadius: 3.5)
                                     .fill(Color.accentColor.opacity(0.12))
                             )
+
+                        Spacer()
+                    }
+                } else {
+                    HStack(spacing: 6) {
+                        Text("正文")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundColor(.secondary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(
+                                RoundedRectangle(cornerRadius: 3.5)
+                                    .fill(Color.secondary.opacity(0.12))
+                            )
+
+                        Text("#\(index + 1)")
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .foregroundColor(.secondary.opacity(0.6))
 
                         Spacer()
                     }

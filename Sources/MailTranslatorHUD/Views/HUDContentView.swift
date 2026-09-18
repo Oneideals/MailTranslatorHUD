@@ -40,6 +40,10 @@ public final class HUDViewModel: ObservableObject {
                 return "正在连接翻译引擎..."
             }
         case .success:
+            if let mail = email, TranslationService.isChineseText(mail.rawContent) {
+                let count = mail.paragraphs.count
+                return count > 0 ? "当前邮件为中文，无需翻译 (共 \(count) 段)" : "当前邮件为中文，无需翻译"
+            }
             let count = email?.paragraphs.count ?? totalParagraphsCount
             return count > 0 ? "全部 \(count) 段翻译就绪 (100%)" : "翻译就绪"
         case .error(let msg):
@@ -74,13 +78,43 @@ public final class HUDViewModel: ObservableObject {
 
                 self.activeMailId = rawData.id
 
-                // 🎯 核心优化：前置拦截！若此邮件已经翻译过并存在缓存，直接 0ms 秒开呈现，不进入翻译中骨架屏与读数
+                // 🎯 核心优化 1：前置拦截！若此邮件已经翻译过并存在缓存，直接 0ms 秒开呈现，不进入翻译中骨架屏与读数
                 let cacheKey = MailCacheService.makeCacheKey(mailId: rawData.id, content: rawData.content, targetLang: targetLang)
                 if let cached = MailCacheService.shared.get(key: cacheKey) {
                     self.email = cached
                     self.totalParagraphsCount = cached.paragraphs.count
                     self.currentTranslatingIndex = cached.paragraphs.count
                     self.status = .success
+                    return
+                }
+
+                // 🎯 核心优化 2：中文邮件智能识别与免翻译直出！
+                // 当目标语言为中文（zhHans）且邮件原文为中文时，无需翻译，直接 0ms 原文秒开，零网络开销与零 Token 消耗
+                if targetLang == .zhHans && TranslationService.isChineseText(rawData.content) {
+                    let paras = TranslationService.shared.splitIntoParagraphs(text: rawData.content)
+                    let chineseParas = paras.map { p in
+                        var cp = p
+                        cp.isLoading = false
+                        cp.translated = p.original
+                        return cp
+                    }
+                    let chineseMail = EmailMessage(
+                        id: rawData.id,
+                        subject: rawData.subject,
+                        sender: rawData.sender,
+                        date: rawData.date,
+                        rawContent: rawData.content,
+                        paragraphs: chineseParas,
+                        summary: "当前邮件为中文原文，无需翻译。",
+                        actionItems: [],
+                        replySuggestions: [],
+                        isSummaryLoading: false
+                    )
+                    self.email = chineseMail
+                    self.totalParagraphsCount = chineseParas.count
+                    self.currentTranslatingIndex = chineseParas.count
+                    self.status = .success
+                    MailCacheService.shared.set(key: cacheKey, message: chineseMail, targetLang: targetLang)
                     return
                 }
 
@@ -228,6 +262,53 @@ public final class HUDViewModel: ObservableObject {
         // 🎯 核心交互：用户点击「重新翻译/刷新」，强制废弃旧缓存，重新触发大模型翻译并覆盖
         let cacheKey = MailCacheService.makeCacheKey(mailId: targetMailId, content: targetContent, targetLang: targetLang)
         MailCacheService.shared.delete(key: cacheKey)
+
+        // 若当前邮件为中文且目标语言为中文，刷新时重点提炼 AI 摘要与回复建议（无需重复翻译中文到中文）
+        if targetLang == .zhHans && TranslationService.isChineseText(targetContent) {
+            for i in 0..<current.paragraphs.count {
+                current.paragraphs[i].isLoading = false
+                current.paragraphs[i].translated = current.paragraphs[i].original
+            }
+            current.isSummaryLoading = true
+            self.email = current
+            self.status = .translating(progress: 0.5)
+
+            currentTranslationTask = Task { [weak self] in
+                guard let self = self else { return }
+                do {
+                    let (summary, actions, suggestions) = try await TranslationService.shared.requestSummaryAndSuggestions(
+                        message: current,
+                        targetLang: targetLang,
+                        config: config
+                    )
+                    Task { @MainActor [weak self] in
+                        guard let self = self else { return }
+                        if self.activeSessionId == sessionToken && self.activeMailId == targetMailId {
+                            var updated = current
+                            updated.summary = summary ?? "当前邮件为中文原文，无需翻译。"
+                            updated.actionItems = actions
+                            updated.replySuggestions = suggestions
+                            updated.isSummaryLoading = false
+                            self.email = updated
+                            self.status = .success
+                            MailCacheService.shared.set(key: cacheKey, message: updated, targetLang: targetLang)
+                        }
+                    }
+                } catch {
+                    Task { @MainActor [weak self] in
+                        guard let self = self else { return }
+                        if self.activeSessionId == sessionToken && self.activeMailId == targetMailId {
+                            var updated = current
+                            updated.summary = "当前邮件为中文原文，无需翻译。"
+                            updated.isSummaryLoading = false
+                            self.email = updated
+                            self.status = .success
+                        }
+                    }
+                }
+            }
+            return
+        }
 
         currentTranslationTask = Task { [weak self] in
             guard let self = self else { return }

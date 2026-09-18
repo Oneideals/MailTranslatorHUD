@@ -1,7 +1,7 @@
 # 🚀 Project Progress & Agent Handover — MailTranslatorHUD
 
-> **Last Updated:** 2026-09-18T02:50:55Z (read-only projection)
-> **Git State:** `clean` | **Branch:** `main` | **Events Count:** 61
+> **Last Updated:** 2026-09-18T09:29:02Z (read-only projection)
+> **Git State:** `dirty` | **Branch:** `main` | **Events Count:** 62
 
 ---
 
@@ -19,11 +19,12 @@ _No open issues._
 
 ## 🔄 Active Leases & In-Progress Work
 
-_No active leases._
+- **agy** (`1fde2bb3-01e8-490b-a339-35d3b753b410`): 实现邮件翻译持久化磁盘缓存、0ms命中前置拦截与清除缓存管理 *(files: sources/mailtranslatorhud/models/emailmessage.swift, sources/mailtranslatorhud/services/mailcacheservice.swift, sources/mailtranslatorhud/views/hudcontentview.swift, sources/mailtranslatorhud/views/settingsview.swift)*
 
 ## 📝 Working Tree Changes
 
-_Working tree is clean._
+- `.M` `Sources/MailTranslatorHUD/Models/EmailMessage.swift`
+- `.M` `Sources/MailTranslatorHUD/Services/MailCacheService.swift`
 
 ## 💡 Handoff Instructions for Next Agent
 

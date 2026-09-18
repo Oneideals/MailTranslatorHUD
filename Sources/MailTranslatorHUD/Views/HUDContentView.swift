@@ -73,6 +73,17 @@ public final class HUDViewModel: ObservableObject {
                 guard self.activeSessionId == sessionToken else { return }
 
                 self.activeMailId = rawData.id
+
+                // 🎯 核心优化：前置拦截！若此邮件已经翻译过并存在缓存，直接 0ms 秒开呈现，不进入翻译中骨架屏与读数
+                let cacheKey = MailCacheService.makeCacheKey(mailId: rawData.id, content: rawData.content, targetLang: targetLang)
+                if let cached = MailCacheService.shared.get(key: cacheKey) {
+                    self.email = cached
+                    self.totalParagraphsCount = cached.paragraphs.count
+                    self.currentTranslatingIndex = cached.paragraphs.count
+                    self.status = .success
+                    return
+                }
+
                 var paragraphs = TranslationService.shared.splitIntoParagraphs(text: rawData.content)
                 for i in 0..<paragraphs.count {
                     paragraphs[i].isLoading = true
@@ -171,7 +182,6 @@ public final class HUDViewModel: ObservableObject {
                     }
                 )
 
-                let cacheKey = MailCacheService.makeCacheKey(mailId: rawData.id, content: rawData.content, targetLang: targetLang)
                 MailCacheService.shared.set(key: cacheKey, message: finalResult, targetLang: targetLang)
 
                 if self.activeSessionId == sessionToken && self.activeMailId == rawData.id {
@@ -214,6 +224,10 @@ public final class HUDViewModel: ObservableObject {
         let targetLang = settings.targetLanguage
         let targetMailId = current.id
         let targetContent = current.rawContent
+
+        // 🎯 核心交互：用户点击「重新翻译/刷新」，强制废弃旧缓存，重新触发大模型翻译并覆盖
+        let cacheKey = MailCacheService.makeCacheKey(mailId: targetMailId, content: targetContent, targetLang: targetLang)
+        MailCacheService.shared.delete(key: cacheKey)
 
         currentTranslationTask = Task { [weak self] in
             guard let self = self else { return }

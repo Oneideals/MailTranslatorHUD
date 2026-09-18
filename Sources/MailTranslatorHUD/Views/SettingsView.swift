@@ -5,6 +5,9 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var testStatus: String? = nil
     @State private var isTesting: Bool = false
+    @State private var cacheUsageText: String = "正在计算缓存..."
+    @State private var isClearingCache: Bool = false
+    @State private var clearSuccess: Bool = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -117,6 +120,43 @@ struct SettingsView: View {
                     }
                 }
 
+                Section("本地存储与缓存") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("翻译持久化缓存")
+                                    .font(.system(size: 12, weight: .medium))
+                                Text(cacheUsageText)
+                                    .font(.system(size: 11))
+                                    .foregroundColor(.secondary)
+                            }
+
+                            Spacer()
+
+                            Button(action: clearCache) {
+                                if isClearingCache {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    HStack(spacing: 4) {
+                                        if clearSuccess {
+                                            Image(systemName: "checkmark")
+                                                .foregroundColor(.green)
+                                        }
+                                        Text(clearSuccess ? "已清理" : "清除缓存")
+                                    }
+                                }
+                            }
+                            .disabled(isClearingCache)
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+
+                        Text("💡 已翻译的邮件保存在本机 ~/Library/Caches，二次点击 0ms 秒开且不消耗 API Token。只有点击右上角「刷新」才会重新翻译并覆盖。")
+                            .font(.system(size: 11))
+                            .foregroundColor(.secondary)
+                    }
+                }
+
                 Section("快捷键") {
                     HStack {
                         Text("触发翻译:")
@@ -161,7 +201,37 @@ struct SettingsView: View {
             }
         }
         .padding(18)
-        .frame(width: 460, height: 485)
+        .frame(width: 470, height: 540)
+        .onAppear {
+            updateCacheUsage()
+        }
+    }
+
+    private func updateCacheUsage() {
+        Task {
+            let usage = MailCacheService.shared.formattedDiskUsage()
+            await MainActor.run {
+                self.cacheUsageText = usage
+            }
+        }
+    }
+
+    private func clearCache() {
+        isClearingCache = true
+        Task {
+            MailCacheService.shared.clearAll()
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            await MainActor.run {
+                self.isClearingCache = false
+                self.clearSuccess = true
+                self.cacheUsageText = "已缓存 0 封邮件 · 0 KB"
+            }
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            await MainActor.run {
+                self.clearSuccess = false
+                self.updateCacheUsage()
+            }
+        }
     }
 
     private func testConnection() {

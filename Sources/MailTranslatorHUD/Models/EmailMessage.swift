@@ -1,6 +1,6 @@
 import Foundation
 
-public struct EmailParagraph: Identifiable, Equatable {
+public struct EmailParagraph: Identifiable, Equatable, Codable {
     public let id: UUID
     public var original: String
     public var translated: String?
@@ -14,7 +14,7 @@ public struct EmailParagraph: Identifiable, Equatable {
     }
 }
 
-public struct ReplySuggestion: Identifiable, Equatable {
+public struct ReplySuggestion: Identifiable, Equatable, Codable {
     public let id: UUID
     public var tone: String
     public var text: String
@@ -26,7 +26,7 @@ public struct ReplySuggestion: Identifiable, Equatable {
     }
 }
 
-public struct EmailMessage: Identifiable, Equatable {
+public struct EmailMessage: Identifiable, Equatable, Codable {
     public let id: String
     public var subject: String
     public var sender: String

@@ -1,14 +1,29 @@
 import Foundation
+import CryptoKit
 
-/// 线程安全的邮件翻译 LRU 内存缓存服务
-/// 用于在用户切换已翻译过的邮件时实现 0 毫秒秒开，杜绝重复的大模型调用与网络开销
+/// 线程安全的邮件翻译双级缓存服务（L1 内存 LRU + L2 磁盘 JSON 文件持久化）
+/// 用户切换邮件时实现 0 毫秒秒开，重启应用后历史翻译依然保留，杜绝重复大模型调用与网络开销
 public final class MailCacheService: @unchecked Sendable {
     public static let shared = MailCacheService()
 
     private let lock = NSLock()
-    private let maxCapacity: Int
-    private var cache: [String: CacheEntry] = [:]
-    private var order: [String] = []
+    private let maxMemoryCapacity: Int
+    private var memoryCache: [String: CacheEntry] = [:]
+    private var lruOrder: [String] = []
+
+    public struct DiskCacheRecord: Codable {
+        public let mailId: String
+        public let targetLanguage: String
+        public let cachedAt: Date
+        public let message: EmailMessage
+
+        public init(mailId: String, targetLanguage: String, cachedAt: Date = Date(), message: EmailMessage) {
+            self.mailId = mailId
+            self.targetLanguage = targetLanguage
+            self.cachedAt = cachedAt
+            self.message = message
+        }
+    }
 
     private struct CacheEntry {
         let message: EmailMessage
@@ -16,58 +31,150 @@ public final class MailCacheService: @unchecked Sendable {
         let timestamp: Date
     }
 
-    public init(maxCapacity: Int = 40) {
-        self.maxCapacity = maxCapacity
+    /// 磁盘缓存存储目录：~/Library/Caches/com.vibecoding.MailTranslatorHUD/Translations/
+    public static let cacheDirectory: URL = {
+        let urls = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)
+        let base = urls.first ?? URL(fileURLWithPath: NSTemporaryDirectory())
+        let dir = base.appendingPathComponent("com.vibecoding.MailTranslatorHUD/Translations", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }()
+
+    public init(maxMemoryCapacity: Int = 50) {
+        self.maxMemoryCapacity = maxMemoryCapacity
     }
 
-    /// 根据邮件唯一标识（或正文内容哈希）与目标语言生成缓存 Key
+    /// 根据邮件唯一标识、正文完整内容与目标语言生成安全的 SHA256 唯一缓存 Key（亦作为文件名）
     public static func makeCacheKey(mailId: String, content: String, targetLang: TargetLanguage) -> String {
-        let hashValue = content.hashValue
-        return "\(mailId)_\(hashValue)_\(targetLang.rawValue)"
+        let raw = "\(mailId)_\(content)_\(targetLang.rawValue)"
+        if let data = raw.data(using: .utf8) {
+            let hash = SHA256.hash(data: data)
+            return hash.compactMap { String(format: "%02x", $0) }.joined()
+        }
+        return "\(mailId)_\(content.hashValue)_\(targetLang.rawValue)"
     }
 
-    /// 尝试读取已翻译的邮件对象
+    /// 尝试读取已翻译的邮件对象（先查 L1 内存，未命中查 L2 磁盘）
     public func get(key: String) -> EmailMessage? {
         lock.lock()
-        defer { lock.unlock() }
+        if let entry = memoryCache[key] {
+            // 命中 L1 内存：更新 LRU 顺序
+            if let idx = lruOrder.firstIndex(of: key) {
+                lruOrder.remove(at: idx)
+                lruOrder.append(key)
+            }
+            lock.unlock()
+            return entry.message
+        }
+        lock.unlock()
 
-        guard let entry = cache[key] else {
+        // 尝试从 L2 磁盘读取
+        let fileURL = Self.cacheDirectory.appendingPathComponent("\(key).json")
+        guard FileManager.default.fileExists(atPath: fileURL.path) else {
             return nil
         }
 
-        // 移到最新访问位置 (LRU)
-        if let idx = order.firstIndex(of: key) {
-            order.remove(at: idx)
-            order.append(key)
-        }
+        do {
+            let data = try Data(contentsOf: fileURL)
+            let record = try JSONDecoder().decode(DiskCacheRecord.self, from: data)
 
-        return entry.message
+            // 回填到 L1 内存
+            setMemoryOnly(key: key, message: record.message, targetLang: TargetLanguage(rawValue: record.targetLanguage) ?? .zhHans)
+            return record.message
+        } catch {
+            return nil
+        }
     }
 
-    /// 保存已翻译（或部分已翻译）的邮件对象
+    /// 保存已翻译邮件对象（双写：更新 L1 内存 + 异步原子写回 L2 磁盘）
     public func set(key: String, message: EmailMessage, targetLang: TargetLanguage) {
+        setMemoryOnly(key: key, message: message, targetLang: targetLang)
+
+        // 异步持久化到磁盘，不阻塞主线程与 UI
+        let record = DiskCacheRecord(
+            mailId: message.id,
+            targetLanguage: targetLang.rawValue,
+            cachedAt: Date(),
+            message: message
+        )
+        DispatchQueue.global(qos: .utility).async {
+            let fileURL = Self.cacheDirectory.appendingPathComponent("\(key).json")
+            if let data = try? JSONEncoder().encode(record) {
+                try? data.write(to: fileURL, options: .atomic)
+            }
+        }
+    }
+
+    /// 仅写入 L1 内存缓存
+    private func setMemoryOnly(key: String, message: EmailMessage, targetLang: TargetLanguage) {
         lock.lock()
         defer { lock.unlock() }
 
-        if cache[key] != nil {
-            if let idx = order.firstIndex(of: key) {
-                order.remove(at: idx)
+        if memoryCache[key] != nil {
+            if let idx = lruOrder.firstIndex(of: key) {
+                lruOrder.remove(at: idx)
             }
-        } else if order.count >= maxCapacity {
-            // 淘汰最久未访问的条目
-            let oldestKey = order.removeFirst()
-            cache.removeValue(forKey: oldestKey)
+        } else if lruOrder.count >= maxMemoryCapacity {
+            let oldestKey = lruOrder.removeFirst()
+            memoryCache.removeValue(forKey: oldestKey)
         }
 
-        order.append(key)
-        cache[key] = CacheEntry(message: message, targetLanguage: targetLang, timestamp: Date())
+        lruOrder.append(key)
+        memoryCache[key] = CacheEntry(message: message, targetLanguage: targetLang, timestamp: Date())
     }
 
-    /// 清空所有缓存
+    /// 删除指定邮件的缓存（内存与磁盘同步删除，用于点击刷新时覆盖）
+    public func delete(key: String) {
+        lock.lock()
+        memoryCache.removeValue(forKey: key)
+        if let idx = lruOrder.firstIndex(of: key) {
+            lruOrder.remove(at: idx)
+        }
+        lock.unlock()
+
+        let fileURL = Self.cacheDirectory.appendingPathComponent("\(key).json")
+        try? FileManager.default.removeItem(at: fileURL)
+    }
+
+    /// 清空所有缓存（清空内存 + 清除磁盘 Translations 目录下全部文件）
     public func clearAll() {
         lock.lock()
-        defer { lock.unlock() }
-        cache.removeAll()
-        order.removeAll()
+        memoryCache.removeAll()
+        lruOrder.removeAll()
+        lock.unlock()
+
+        let dir = Self.cacheDirectory
+        if let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+            for file in files where file.pathExtension == "json" {
+                try? FileManager.default.removeItem(at: file)
+            }
+        }
+    }
+
+    /// 统计磁盘缓存用量与文件数量
+    public func calculateDiskUsage() -> (count: Int, totalBytes: Int64) {
+        let fileManager = FileManager.default
+        guard let files = try? fileManager.contentsOfDirectory(at: Self.cacheDirectory, includingPropertiesForKeys: [.fileSizeKey]) else {
+            return (0, 0)
+        }
+        var count = 0
+        var totalBytes: Int64 = 0
+        for file in files where file.pathExtension == "json" {
+            count += 1
+            if let attrs = try? file.resourceValues(forKeys: [.fileSizeKey]), let size = attrs.fileSize {
+                totalBytes += Int64(size)
+            }
+        }
+        return (count, totalBytes)
+    }
+
+    /// 格式化后的磁盘缓存占用文案（如：已缓存 18 封邮件 · 350 KB）
+    public func formattedDiskUsage() -> String {
+        let (count, bytes) = calculateDiskUsage()
+        if count == 0 {
+            return "暂无缓存"
+        }
+        let formattedSize = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+        return "已缓存 \(count) 封邮件 · \(formattedSize)"
     }
 }

@@ -6,6 +6,7 @@ public enum TranslationProvider: String, CaseIterable, Identifiable, Codable, Se
     case openai = "OpenAI (GPT-4o / 4o-mini)"
     case custom = "自定义 OpenAI 兼容接口"
     case agyCLI = "Google Antigravity (本地 AGy CLI)"
+    case appleSystem = "Apple 系统翻译（离线·macOS 26+）"
     case mock = "演示离线模式 (无需 API Key)"
 
     public var id: String { rawValue }
@@ -19,6 +20,9 @@ public enum TranslationProvider: String, CaseIterable, Identifiable, Codable, Se
         case .custom:
             return "https://api.example.com/v1"
         case .agyCLI:
+            return ""
+        case .appleSystem:
+            // 系统翻译在本机完成，没有可填的 HTTP 端点
             return ""
         case .mock:
             return ""
@@ -35,8 +39,24 @@ public enum TranslationProvider: String, CaseIterable, Identifiable, Codable, Se
             return "gpt-3.5-turbo"
         case .agyCLI:
             return "gemini-3.8-flash-high"
+        case .appleSystem:
+            // 不是真正的模型名：它只是系统翻译在缓存指纹里的稳定标识
+            return "system-on-device"
         case .mock:
             return "mock-engine"
+        }
+    }
+
+    /// 是否走 OpenAI 兼容的 HTTP 接口（只有这三种 provider 需要 API Key / 端点 / 模型名）
+    ///
+    /// 系统翻译在设备本地完成、AGy CLI 继承本地登录态、演示模式本就不联网，
+    /// 设置页据此决定要不要显示 API Key 区块与「测试 API 连接」按钮。
+    public var requiresAPIKey: Bool {
+        switch self {
+        case .deepseek, .openai, .custom:
+            return true
+        case .agyCLI, .appleSystem, .mock:
+            return false
         }
     }
 }

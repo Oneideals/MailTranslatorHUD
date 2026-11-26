@@ -27,7 +27,7 @@ struct SettingsView: View {
             Form {
                 Section("AI 翻译引擎配置") {
                     Picker("服务提供商", selection: $settings.provider) {
-                        ForEach(TranslationProvider.allCases) { provider in
+                        ForEach(selectableProviders) { provider in
                             Text(provider.rawValue).tag(provider)
                         }
                     }
@@ -84,7 +84,7 @@ struct SettingsView: View {
                                 .font(.system(size: 11))
                                 .foregroundColor(.secondary)
                         }
-                    } else if settings.provider != .mock {
+                    } else if settings.provider.requiresAPIKey {
                         TextField("API 端点 (Base URL):", text: $settings.apiEndpoint)
                             .textFieldStyle(.roundedBorder)
 
@@ -93,6 +93,10 @@ struct SettingsView: View {
 
                         TextField("模型名称 (Model):", text: $settings.modelName)
                             .textFieldStyle(.roundedBorder)
+                    } else if settings.provider == .appleSystem {
+                        Text("💡 由 macOS 内置翻译在设备上离线完成，无需 API Key。若目标语言包未安装，系统会提示下载。")
+                            .font(.system(size: 11))
+                            .foregroundColor(.secondary)
                     } else {
                         Text("💡 演示模式内置模拟翻译与要点提取，无需任何网络请求或 API Key。")
                             .font(.system(size: 11))
@@ -186,7 +190,7 @@ struct SettingsView: View {
                         }
                     }
                     .disabled(isTesting)
-                } else if settings.provider != .mock {
+                } else if settings.provider.requiresAPIKey {
                     Button(action: testConnection) {
                         if isTesting {
                             ProgressView().controlSize(.small)
@@ -205,6 +209,19 @@ struct SettingsView: View {
         .onAppear {
             updateCacheUsage()
         }
+    }
+
+    /// 设置页可选的 provider
+    ///
+    /// 系统翻译只从 macOS 26 起对本产品开放（P0 计划的产品门槛）：旧系统上选中它只会静默回退到
+    /// LLM，不如直接不列。但如果设置里已经存着 `.appleSystem`（降级安装 / 迁移过来的偏好），
+    /// 仍把它留在列表里 —— 否则 Picker 选不中当前值，会显示成空白。
+    private var selectableProviders: [TranslationProvider] {
+        guard #available(macOS 26.0, *) else {
+            let showsAppleSystem = settings.provider == .appleSystem
+            return TranslationProvider.allCases.filter { $0 != .appleSystem || showsAppleSystem }
+        }
+        return TranslationProvider.allCases
     }
 
     private func updateCacheUsage() {

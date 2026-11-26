@@ -1,6 +1,37 @@
 import Foundation
 import NaturalLanguage
 
+#if canImport(Translation)
+import Translation
+#endif
+
+/// 一次翻译请求**实际**使用的引擎
+///
+/// 与 `TranslationProvider` 刻意分成两个类型：provider 是「用户想要什么」，
+/// engine 是「这次真的用了什么」。系统翻译不可用、或没配 API Key 时两者会分叉，
+/// 而回退逻辑与缓存指纹都必须以 engine 为准。
+public enum TranslationEngine: Sendable, Equatable {
+    /// Apple 系统翻译（离线，在本机完成）
+    case appleSystem
+    /// OpenAI 兼容的大模型 HTTP 接口
+    case llm
+    /// 本地 AGy CLI
+    case agyCLI
+    /// 演示离线模式
+    case mock
+}
+
+/// 引擎分派层自己产生的错误
+///
+/// 系统翻译这几种失败对用户来说都是「这一次用不了系统翻译」，由 `TranslationService`
+/// 统一回退到 LLM / 演示路径；分得这么细是为了日志与排障能看出到底死在哪一步。
+public enum TranslationEngineError: Error, Equatable {
+    /// 本机（或当前 SDK）根本用不了系统翻译
+    case appleSystemUnavailable
+    /// 会话宿主还没交出与本目标语言一致的会话（视图未装载 / 刚切目标语言且一直没等到）
+    case appleSessionUnavailable
+}
+
 public final class TranslationService: Sendable {
     public static let shared = TranslationService()
 
@@ -245,32 +276,77 @@ public final class TranslationService: Sendable {
             fingerprint: TranslationFingerprint(config: config)
         )
         if let cached = MailCacheService.shared.get(key: cacheKey) {
-            for (index, para) in cached.paragraphs.enumerated() {
-                if let trans = para.translated {
-                    onParagraphComplete(index, trans)
-                }
-            }
-            onProgressUpdate(cached.paragraphs.count, cached.paragraphs.count)
-            onSummaryUpdate(cached.summary, cached.actionItems, cached.replySuggestions)
-            return cached
-        }
-
-        // 2. Mock 演示模式
-        if config.provider == .mock {
-            return try await executeMockSegmentStreaming(
-                message: message,
-                targetLang: targetLang,
-                cacheKey: cacheKey,
-                onParagraphChunk: onParagraphChunk,
+            return replayCached(
+                cached,
                 onParagraphComplete: onParagraphComplete,
                 onProgressUpdate: onProgressUpdate,
                 onSummaryUpdate: onSummaryUpdate
             )
         }
 
-        // 3. 本地 AGy CLI 模式
-        if config.provider == .agyCLI {
-            return try await executeAGySegmentStreaming(
+        // 2. 引擎分派：用户选的 provider 未必就是这次能用的引擎
+        //    系统翻译拿不到会话 / 语言对不支持、选了大模型却没填 Key，都要先降级再说
+        let engine = await resolvedEngine(for: config, message: message, targetLang: targetLang)
+
+        switch engine {
+        case .appleSystem:
+            do {
+                return try await executeSegmentStreaming(
+                    engine: engine,
+                    message: message,
+                    targetLang: targetLang,
+                    config: config,
+                    cacheKey: cacheKey,
+                    onParagraphChunk: onParagraphChunk,
+                    onParagraphComplete: onParagraphComplete,
+                    onProgressUpdate: onProgressUpdate,
+                    onSummaryUpdate: onSummaryUpdate
+                )
+            } catch {
+                // 用户切走邮件不是「系统翻译失败」：取消必须原样上抛，交给调用方静默结束。
+                // 把取消当成失败去回退 LLM，等于每次切换邮件都白跑一轮请求。
+                if Task.isCancelled || error is CancellationError {
+                    throw CancellationError()
+                }
+
+                // 系统翻译这条路失败（抛错 / 用户取消语言包下载）统一回退 LLM / 演示。
+                // 指纹同时换成「真正产出译文的引擎」：否则回退结果会占住系统翻译的缓存槽，
+                // 用户装好语言包后重看这封邮件只会命中回退那份译文，系统翻译永远不再被尝试。
+                let fallbackEngine = Self.resolveEngine(
+                    provider: config.provider,
+                    apiKey: config.apiKey,
+                    appleAvailable: false
+                )
+                let fallbackCacheKey = MailCacheService.makeCacheKey(
+                    mailId: message.id,
+                    content: message.rawContent,
+                    targetLang: targetLang,
+                    fingerprint: Self.fingerprint(for: fallbackEngine, config: config)
+                )
+                if let cached = MailCacheService.shared.get(key: fallbackCacheKey) {
+                    return replayCached(
+                        cached,
+                        onParagraphComplete: onParagraphComplete,
+                        onProgressUpdate: onProgressUpdate,
+                        onSummaryUpdate: onSummaryUpdate
+                    )
+                }
+                return try await executeSegmentStreaming(
+                    engine: fallbackEngine,
+                    message: message,
+                    targetLang: targetLang,
+                    config: config,
+                    cacheKey: fallbackCacheKey,
+                    onParagraphChunk: onParagraphChunk,
+                    onParagraphComplete: onParagraphComplete,
+                    onProgressUpdate: onProgressUpdate,
+                    onSummaryUpdate: onSummaryUpdate
+                )
+            }
+
+        case .llm, .agyCLI, .mock:
+            return try await executeSegmentStreaming(
+                engine: engine,
                 message: message,
                 targetLang: targetLang,
                 config: config,
@@ -281,31 +357,6 @@ public final class TranslationService: Sendable {
                 onSummaryUpdate: onSummaryUpdate
             )
         }
-
-        // 4. 若无 API Key 走 Mock 演示
-        if config.apiKey.trimmingCharacters(in: .whitespaces).isEmpty {
-            return try await executeMockSegmentStreaming(
-                message: message,
-                targetLang: targetLang,
-                cacheKey: cacheKey,
-                onParagraphChunk: onParagraphChunk,
-                onParagraphComplete: onParagraphComplete,
-                onProgressUpdate: onProgressUpdate,
-                onSummaryUpdate: onSummaryUpdate
-            )
-        }
-
-        // 5. 真实大模型 API：逐段流式出字 + 后台并发摘要提炼
-        return try await executeAPISegmentStreaming(
-            message: message,
-            targetLang: targetLang,
-            config: config,
-            cacheKey: cacheKey,
-            onParagraphChunk: onParagraphChunk,
-            onParagraphComplete: onParagraphComplete,
-            onProgressUpdate: onProgressUpdate,
-            onSummaryUpdate: onSummaryUpdate
-        )
     }
 
     /// 兼容老接口
@@ -340,6 +391,205 @@ public final class TranslationService: Sendable {
             onSummaryUpdate: { _, _, _ in }
         )
     }
+
+    // MARK: - 引擎解析与分派
+
+    /// 结合 provider 与「系统翻译是否可用」决定本次实际使用的引擎
+    ///
+    /// 纯函数：`appleAvailable` 由调用方算好后传进来（系统翻译要拿会话、要问框架，只有这么算得准），
+    /// 于是「用户选了什么 → 这次到底用什么」这条判定可以在没有语言包、没有网络的机器上逐条钉死。
+    public static func resolveEngine(
+        provider: TranslationProvider,
+        apiKey: String,
+        appleAvailable: Bool
+    ) -> TranslationEngine {
+        switch provider {
+        case .appleSystem:
+            // 系统翻译拿不到会话 / 语言对不支持时，按「有没有 API Key」退到 LLM 或演示模式，
+            // 与下面大模型 provider 的降级规则完全一致：不让用户因为选了系统翻译就彻底没有译文。
+            guard appleAvailable else {
+                return hasAPIKey(apiKey) ? .llm : .mock
+            }
+            return .appleSystem
+        case .agyCLI:
+            return .agyCLI
+        case .mock:
+            return .mock
+        case .deepseek, .openai, .custom:
+            return hasAPIKey(apiKey) ? .llm : .mock
+        }
+    }
+
+    /// API Key 是否真的填了（只有空白字符不算）
+    static func hasAPIKey(_ apiKey: String) -> Bool {
+        !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// 系统翻译回退到 LLM 时用的模型标识（见 `fingerprint(for:config:)`）
+    static let appleFallbackModelMarker = "system-on-device+llm-fallback"
+
+    /// 引擎 → 缓存指纹
+    ///
+    /// 指纹里的 provider 必须是**实际产出译文**的引擎。系统翻译失败后回退 LLM 时如果不换指纹，
+    /// 回退结果会写进系统翻译那一格缓存：用户装好语言包也不会再试系统翻译，永远读到回退那份译文。
+    public static func fingerprint(
+        for engine: TranslationEngine,
+        config: TranslationConfig
+    ) -> TranslationFingerprint {
+        switch engine {
+        case .appleSystem:
+            return TranslationFingerprint(
+                provider: .appleSystem,
+                model: TranslationProvider.appleSystem.defaultModel
+            )
+        case .agyCLI:
+            return TranslationFingerprint(provider: .agyCLI, model: config.modelName)
+        case .mock:
+            return TranslationFingerprint(provider: .mock, model: TranslationProvider.mock.defaultModel)
+        case .llm:
+            // 从 .appleSystem 回退过来时 config 里的 provider / modelName 仍是系统翻译的，
+            // 直接照抄就与大模型自己那一格撞键；显式打上回退标记，两边互不覆盖。
+            guard config.provider != .appleSystem else {
+                return TranslationFingerprint(provider: .appleSystem, model: appleFallbackModelMarker)
+            }
+            return TranslationFingerprint(config: config)
+        }
+    }
+
+    /// 用 NaturalLanguage 猜原文语言，供系统翻译的可用性探测使用
+    ///
+    /// 猜不出来（空文本 / 无文字内容）就返回 nil：宁可判「系统翻译不可用」去回退 LLM，
+    /// 也不要拿一个瞎猜的语言对去请求语言包。
+    static func detectedSourceLanguage(for text: String) -> Locale.Language? {
+        let sample = String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(2000))
+        guard !sample.isEmpty else { return nil }
+
+        let recognizer = NLLanguageRecognizer()
+        recognizer.processString(sample)
+        guard let dominant = recognizer.dominantLanguage else { return nil }
+        return Locale.Language(identifier: dominant.rawValue)
+    }
+
+    /// 系统翻译当前能不能直接用
+    ///
+    /// 两步判断，顺序有讲究：
+    /// 1. 会话宿主里已经有目标语言一致的会话 —— 那就是能直接用，不必再问框架（省一次异步探测）；
+    /// 2. 还没有会话（宿主视图刚装载 / 刚切目标语言）—— 问 `LanguageAvailability` 这对语言支不支持。
+    ///    语言包缺失仍算「支持」：`.translationTask` 会在系统 UI 里请求下载并显示进度。
+    static func appleSystemAvailable(for targetLang: TargetLanguage, content: String) async -> Bool {
+        #if canImport(Translation)
+        if #available(macOS 15.0, *) {
+            let expectedLocale = AppleTranslationService.locale(for: targetLang)
+            if let session = await AppleTranslationSessionStore.shared.current() {
+                // 已有会话就看它是不是本次请求要的那个；语言不一致说明宿主还没换过来，
+                // 让它退下去问框架（下面的 status 探测），而不是拿一个会译错语言的会话硬上
+                return Self.sessionMatchesTarget(session, targetLang)
+            }
+
+            guard let source = detectedSourceLanguage(for: content) else { return false }
+            let status = await LanguageAvailability().status(from: source, to: expectedLocale)
+            return AppleTranslationService.isSupportedStatus(AppleTranslationAvailability.from(status))
+        }
+        #endif
+        return false
+    }
+
+    /// 本次真正使用的引擎（含系统翻译的异步探测）
+    private func resolvedEngine(
+        for config: TranslationConfig,
+        message: EmailMessage,
+        targetLang: TargetLanguage
+    ) async -> TranslationEngine {
+        // 只有 .appleSystem 需要探测成本，其余 provider 的判定是纯函数
+        var appleAvailable = false
+        if config.provider == .appleSystem {
+            appleAvailable = await Self.appleSystemAvailable(for: targetLang, content: message.rawContent)
+        }
+        return Self.resolveEngine(provider: config.provider, apiKey: config.apiKey, appleAvailable: appleAvailable)
+    }
+
+    /// 按引擎执行流式管线（系统翻译也在内，保持 switch 穷尽：引擎枚举只此一处展开）
+    private func executeSegmentStreaming(
+        engine: TranslationEngine,
+        message: EmailMessage,
+        targetLang: TargetLanguage,
+        config: TranslationConfig,
+        cacheKey: String,
+        onParagraphChunk: @Sendable @escaping (Int, String) -> Void,
+        onParagraphComplete: @Sendable @escaping (Int, String) -> Void,
+        onProgressUpdate: @Sendable @escaping (Int, Int) -> Void,
+        onSummaryUpdate: @Sendable @escaping (String?, [String], [ReplySuggestion]) -> Void
+    ) async throws -> EmailMessage {
+        switch engine {
+        case .mock:
+            return try await executeMockSegmentStreaming(
+                message: message,
+                targetLang: targetLang,
+                cacheKey: cacheKey,
+                onParagraphChunk: onParagraphChunk,
+                onParagraphComplete: onParagraphComplete,
+                onProgressUpdate: onProgressUpdate,
+                onSummaryUpdate: onSummaryUpdate
+            )
+        case .agyCLI:
+            return try await executeAGySegmentStreaming(
+                message: message,
+                targetLang: targetLang,
+                config: config,
+                cacheKey: cacheKey,
+                onParagraphChunk: onParagraphChunk,
+                onParagraphComplete: onParagraphComplete,
+                onProgressUpdate: onProgressUpdate,
+                onSummaryUpdate: onSummaryUpdate
+            )
+        case .llm:
+            return try await executeAPISegmentStreaming(
+                message: message,
+                targetLang: targetLang,
+                config: config,
+                cacheKey: cacheKey,
+                onParagraphChunk: onParagraphChunk,
+                onParagraphComplete: onParagraphComplete,
+                onProgressUpdate: onProgressUpdate,
+                onSummaryUpdate: onSummaryUpdate
+            )
+        case .appleSystem:
+            #if canImport(Translation)
+            if #available(macOS 15.0, *) {
+                return try await executeAppleSegmentStreaming(
+                    message: message,
+                    targetLang: targetLang,
+                    cacheKey: cacheKey,
+                    onParagraphChunk: onParagraphChunk,
+                    onParagraphComplete: onParagraphComplete,
+                    onProgressUpdate: onProgressUpdate,
+                    onSummaryUpdate: onSummaryUpdate
+                )
+            }
+            #endif
+            // 当前 SDK 编译不出 Translation 框架时，`resolvedEngine` 不会给出 `.appleSystem`；
+            // 这条分支只为保持 switch 穷尽，真走到这里就是一次可解释的降级。
+            throw TranslationEngineError.appleSystemUnavailable
+        }
+    }
+
+    /// 缓存命中时按既有顺序回放回调（逐段完成 → 进度 → 摘要），不发起任何网络/系统调用
+    private func replayCached(
+        _ cached: EmailMessage,
+        onParagraphComplete: @Sendable @escaping (Int, String) -> Void,
+        onProgressUpdate: @Sendable @escaping (Int, Int) -> Void,
+        onSummaryUpdate: @Sendable @escaping (String?, [String], [ReplySuggestion]) -> Void
+    ) -> EmailMessage {
+        for (index, para) in cached.paragraphs.enumerated() {
+            if let trans = para.translated {
+                onParagraphComplete(index, trans)
+            }
+        }
+        onProgressUpdate(cached.paragraphs.count, cached.paragraphs.count)
+        onSummaryUpdate(cached.summary, cached.actionItems, cached.replySuggestions)
+        return cached
+    }
+
 
     // MARK: - 大模型逐段流式流水线执行
 
@@ -432,6 +682,115 @@ public final class TranslationService: Sendable {
         MailCacheService.shared.set(key: cacheKey, message: updatedMessage, targetLang: targetLang)
         return updatedMessage
     }
+
+    // MARK: - 系统翻译逐段流式流水线执行
+
+    #if canImport(Translation)
+    /// 会话是否就是本次请求要的那个
+    ///
+    /// 会话的目标语言由 `.translationTask` 决定，`AppleTranslationService.translate(_:target:session:)`
+    /// 的 `target` 参数改不了它。拿一个目标语言不一致的会话去翻，产出的会是另一种语言的译文而不会报错，
+    /// 所以「会话语言 == 本次请求语言」这道校验必须在调用点就做完。
+    /// 会话没报出目标语言（nil）时按可用处理：校验不了就别凭空拦截。
+    @available(macOS 15.0, *)
+    static func sessionMatchesTarget(_ session: TranslationSession, _ targetLang: TargetLanguage) -> Bool {
+        session.targetLanguage.map { $0 == AppleTranslationService.locale(for: targetLang) } ?? true
+    }
+
+    /// 取一个与本次目标语言一致的系统翻译会话；最多等 600ms
+    ///
+    /// 为什么要等：宿主视图刚换目标语言时，新会话要几十毫秒才由 `.translationTask` 交出来。
+    /// 一拿不到就降级，用户“改完语言马上按 ⌥+T”就会拿到一份降级译文（没配 Key 时甚至是演示文案）。
+    /// 但等待必须有上限：真拿不到会话的机器（旧系统 / 宿主视图没起来）不该让每次翻译都白等更久。
+    @available(macOS 15.0, *)
+    static func waitForSessionMatchingTarget(
+        _ targetLang: TargetLanguage,
+        maxAttempts: Int = 10,
+        intervalNanos: UInt64 = 60_000_000
+    ) async -> TranslationSession? {
+        let attempts = max(1, maxAttempts)
+        for attempt in 0..<attempts {
+            if let session = await AppleTranslationSessionStore.shared.current(),
+               sessionMatchesTarget(session, targetLang) {
+                return session
+            }
+            // 最后一次不再睡：等不到就是等不到
+            if attempt < attempts - 1 {
+                try? await Task.sleep(nanoseconds: intervalNanos)
+            }
+        }
+        return nil
+    }
+
+    /// 系统翻译的流式管线：与大模型通道同构（整批取译文 → 按块打字机回放 → 落缓存）
+    ///
+    /// 与大模型通道的差异只有两处，都是离线引擎的固有约束：
+    /// 1. 摘要与回复建议产不出来：明确回调空结果并结束「生成中」态，不要让界面永远转圈；
+    /// 2. 没有网络请求可以取消：会话本身就是从宿主视图借来的，不缓存、不重建，用完即弃。
+    @available(macOS 15.0, *)
+    private func executeAppleSegmentStreaming(
+        message: EmailMessage,
+        targetLang: TargetLanguage,
+        cacheKey: String,
+        onParagraphChunk: @Sendable @escaping (Int, String) -> Void,
+        onParagraphComplete: @Sendable @escaping (Int, String) -> Void,
+        onProgressUpdate: @Sendable @escaping (Int, Int) -> Void,
+        onSummaryUpdate: @Sendable @escaping (String?, [String], [ReplySuggestion]) -> Void
+    ) async throws -> EmailMessage {
+
+        var updated = message
+        let totalCount = message.paragraphs.count
+
+        // 会话只能从宿主视图借，且必须就是本次目标语言那个：拿不到就是「这一次用不了系统翻译」，抛错交给上层回退
+        guard let session = await Self.waitForSessionMatchingTarget(targetLang) else {
+            throw TranslationEngineError.appleSessionUnavailable
+        }
+
+        // 与大模型批量通道同一分块规则（每批 ≤6 段）：长邮件拆成几次系统调用，
+        // 任一批抛错即整封回退，半译半原文会让双语对照错位。
+        var translatedTexts: [String] = []
+        translatedTexts.reserveCapacity(totalCount)
+        for chunk in BatchTranslation.chunked(message.paragraphs.map(\.original)) {
+            let texts = try await AppleTranslationService().translate(chunk, target: targetLang, session: session)
+            translatedTexts.append(contentsOf: texts)
+        }
+
+        // 离线系统翻译产不出摘要与回复建议：清空并结束「生成中」态
+        updated.summary = nil
+        updated.actionItems = []
+        updated.replySuggestions = []
+        updated.isSummaryLoading = false
+
+        // 展现层：与大模型通道一致，按块平滑打字涌现（单段最多 150 块 ≈ 1.5 秒）
+        for index in 0..<totalCount {
+            onProgressUpdate(index + 1, totalCount)
+            let transText = index < translatedTexts.count
+                ? translatedTexts[index]
+                : updated.paragraphs[index].original
+
+            let plan = TypewriterPlan.make(characterCount: transText.count)
+            for chunk in plan.chunks(of: transText) {
+                try? await Task.sleep(nanoseconds: plan.delayNanos)
+                onParagraphChunk(index, chunk)
+            }
+
+            updated.paragraphs[index].translated = transText
+            updated.paragraphs[index].isLoading = false
+            onParagraphComplete(index, transText)
+
+            try? await Task.sleep(nanoseconds: 60_000_000)
+        }
+
+        // 摘要回调放在段落之后：与大模型通道的回调顺序保持一致
+        onSummaryUpdate(nil, [], [])
+
+        // 途中被取消时同样不落缓存（与大模型通道同一条理由：回退的原文不能被持久化）
+        try Task.checkCancellation()
+        MailCacheService.shared.set(key: cacheKey, message: updated, targetLang: targetLang)
+        return updated
+    }
+    #endif
+
 
     /// 单段极速获取：直接发送轻量 prompt，获取纯净翻译文本
     ///

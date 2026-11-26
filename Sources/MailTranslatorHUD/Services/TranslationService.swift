@@ -381,7 +381,14 @@ public final class TranslationService: Sendable {
                 client: LLMClient(config: config)
             )
         } catch {
-            // 与原有逐段 catch 的语义一致：拿不到译文的段落回退为原文。
+            // 用户切走邮件不是「批失败」：取消必须原样上抛，由调用方静默结束。
+            // 若把取消也当成失败回退原文，整封邮件会把「原文」当译文写进缓存，
+            // 下次命中缓存就永远不再翻译（译文与原文逐字节相同）。
+            // 注意：URLSession 取消时抛的是 URLError(.cancelled) 而不是 CancellationError，
+            // 所以这里只能靠 Task.isCancelled 判定，不能按错误类型判定。
+            if Task.isCancelled { throw CancellationError() }
+
+            // 与原有逐段 catch 的语义一致：真正拿不到译文的段落回退为原文。
             // 半译半原文会让双语对照错位，所以整批失败即整封回退。
             translatedTexts = message.paragraphs.map(\.original)
         }
@@ -415,11 +422,17 @@ public final class TranslationService: Sendable {
         updatedMessage.isSummaryLoading = false
 
         onSummaryUpdate(summary, actions, suggestions)
+
+        // 途中被取消时同样不落缓存：此时消息里可能就是「回退的原文」，
+        // 一旦持久化，用户重开这封邮件就是 0ms 缓存命中，翻译永远不再发生。
+        try Task.checkCancellation()
         MailCacheService.shared.set(key: cacheKey, message: updatedMessage, targetLang: targetLang)
         return updatedMessage
     }
 
-    /// 单段极速获取：直接发送轻量 prompt，获取纯净翻译文本（并发通道核心调用）
+    /// 单段极速获取：直接发送轻量 prompt，获取纯净翻译文本
+    ///
+    /// 当前无调用点：正文改由 `BatchTranslation` 的段落批量通道产出，本方法仅保留待后续清理。
     private func fetchSingleParagraphTranslation(
         text: String,
         targetLang: TargetLanguage,

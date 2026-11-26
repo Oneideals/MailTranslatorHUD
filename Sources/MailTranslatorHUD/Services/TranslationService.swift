@@ -400,10 +400,13 @@ public final class TranslationService: Sendable {
                 ? translatedTexts[index]
                 : updatedMessage.paragraphs[index].original
 
-            // 逐字平滑打字流出（10ms/字）
-            for char in transText {
-                try? await Task.sleep(nanoseconds: 10_000_000)
-                onParagraphChunk(index, String(char))
+            // 按块平滑打字流出（10ms/块，单段最多 150 块 = 1.5 秒）。
+            // 逐字 10ms 时一段 3000 字要打 30 秒，整封长邮件能拖到几分钟；切块后节奏封顶，
+            // 短段落仍逐字涌现。切块不丢字、不改顺序，回放拼接回去与 `transText` 逐字符一致。
+            let plan = TypewriterPlan.make(characterCount: transText.count)
+            for chunk in plan.chunks(of: transText) {
+                try? await Task.sleep(nanoseconds: plan.delayNanos)
+                onParagraphChunk(index, chunk)
             }
 
             updatedMessage.paragraphs[index].translated = transText

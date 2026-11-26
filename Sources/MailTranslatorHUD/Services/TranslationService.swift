@@ -369,27 +369,29 @@ public final class TranslationService: Sendable {
             }
         }
 
-        // ⚡️ 核心：段落并发极速通道 (Parallel Concurrency Pipeline)
-        // 1. 网络层：所有段落几乎在同一毫秒并发发起翻译请求，网络与模型推理总耗时从 N段累加 骤降为 单段耗时！
-        let parallelTasks = message.paragraphs.enumerated().map { (index, para) in
-            Task { () -> (Int, String) in
-                do {
-                    let trans = try await self.fetchSingleParagraphTranslation(
-                        text: para.original,
-                        targetLang: targetLang,
-                        config: config
-                    )
-                    return (index, trans)
-                } catch {
-                    return (index, para.original)
-                }
-            }
+        // ⚡️ 核心：段落批量通道 (Batch Pipeline)
+        // 14 段邮件不再发 14 个并发请求，而是每 6 段一批，ceil(14/6)=3 个请求：
+        // 既避开 provider 的并发限流，也把「N 次模型冷启动」压成 3 次。
+        // 批内段号必须一一对应，由 BatchTranslation.alignedTexts 校验；任一批不可用即整体回退原文。
+        let translatedTexts: [String]
+        do {
+            translatedTexts = try await BatchTranslation.translate(
+                paragraphs: message.paragraphs.map(\.original),
+                targetLang: targetLang,
+                client: LLMClient(config: config)
+            )
+        } catch {
+            // 与原有逐段 catch 的语义一致：拿不到译文的段落回退为原文。
+            // 半译半原文会让双语对照错位，所以整批失败即整封回退。
+            translatedTexts = message.paragraphs.map(\.original)
         }
 
-        // 2. 展现层：前台按顺序丝滑打字涌现，段落0打字时段落1、2、3已在后台并行就绪，零网络等待无缝衔接！
-        for (index, task) in parallelTasks.enumerated() {
+        // 展现层：译文已一次性批量就绪，这里只负责按顺序丝滑打字涌现
+        for index in 0..<totalCount {
             onProgressUpdate(index + 1, totalCount)
-            let (_, transText) = await task.value
+            let transText = index < translatedTexts.count
+                ? translatedTexts[index]
+                : updatedMessage.paragraphs[index].original
 
             // 逐字平滑打字流出（10ms/字）
             for char in transText {

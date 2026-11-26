@@ -67,6 +67,7 @@ public final class HUDViewModel: ObservableObject {
 
         let config = settings.toConfig()
         let targetLang = settings.targetLanguage
+        let fingerprint = TranslationFingerprint(config: config)
 
         currentTranslationTask = Task { [weak self] in
             guard let self = self else { return }
@@ -79,7 +80,7 @@ public final class HUDViewModel: ObservableObject {
                 self.activeMailId = rawData.id
 
                 // 🎯 核心优化 1：前置拦截！若此邮件已经翻译过并存在缓存，直接 0ms 秒开呈现，不进入翻译中骨架屏与读数
-                let cacheKey = MailCacheService.makeCacheKey(mailId: rawData.id, content: rawData.content, targetLang: targetLang)
+                let cacheKey = MailCacheService.makeCacheKey(mailId: rawData.id, content: rawData.content, targetLang: targetLang, fingerprint: fingerprint)
                 if let cached = MailCacheService.shared.get(key: cacheKey) {
                     self.email = cached
                     self.totalParagraphsCount = cached.paragraphs.count
@@ -173,7 +174,7 @@ public final class HUDViewModel: ObservableObject {
                             }
 
                             // 核心收益：后台即使被切走也静默写回缓存，等用户切回瞬间秒开！
-                            let cacheKey = MailCacheService.makeCacheKey(mailId: rawData.id, content: rawData.content, targetLang: targetLang)
+                            let cacheKey = MailCacheService.makeCacheKey(mailId: rawData.id, content: rawData.content, targetLang: targetLang, fingerprint: fingerprint)
                             MailCacheService.shared.set(key: cacheKey, message: workingMail, targetLang: targetLang)
 
                             if self.activeSessionId == sessionToken && self.activeMailId == rawData.id {
@@ -206,7 +207,7 @@ public final class HUDViewModel: ObservableObject {
                             workingMail.replySuggestions = suggestions
                             workingMail.isSummaryLoading = false
 
-                            let cacheKey = MailCacheService.makeCacheKey(mailId: rawData.id, content: rawData.content, targetLang: targetLang)
+                            let cacheKey = MailCacheService.makeCacheKey(mailId: rawData.id, content: rawData.content, targetLang: targetLang, fingerprint: fingerprint)
                             MailCacheService.shared.set(key: cacheKey, message: workingMail, targetLang: targetLang)
 
                             if self.activeSessionId == sessionToken && self.activeMailId == rawData.id {
@@ -255,12 +256,13 @@ public final class HUDViewModel: ObservableObject {
         self.status = .translating(progress: 0.05)
 
         let config = settings.toConfig()
+        let fingerprint = TranslationFingerprint(config: config)
         let targetLang = settings.targetLanguage
         let targetMailId = current.id
         let targetContent = current.rawContent
 
         // 🎯 核心交互：用户点击「重新翻译/刷新」，强制废弃旧缓存，重新触发大模型翻译并覆盖
-        let cacheKey = MailCacheService.makeCacheKey(mailId: targetMailId, content: targetContent, targetLang: targetLang)
+        let cacheKey = MailCacheService.makeCacheKey(mailId: targetMailId, content: targetContent, targetLang: targetLang, fingerprint: fingerprint)
         MailCacheService.shared.delete(key: cacheKey)
 
         // 若当前邮件为中文且目标语言为中文，刷新时重点提炼 AI 摘要与回复建议（无需重复翻译中文到中文）
@@ -345,7 +347,7 @@ public final class HUDViewModel: ObservableObject {
                                 current.paragraphs[index].isLoading = false
                             }
 
-                            let cacheKey = MailCacheService.makeCacheKey(mailId: targetMailId, content: targetContent, targetLang: targetLang)
+                            let cacheKey = MailCacheService.makeCacheKey(mailId: targetMailId, content: targetContent, targetLang: targetLang, fingerprint: fingerprint)
                             MailCacheService.shared.set(key: cacheKey, message: current, targetLang: targetLang)
 
                             if self.activeSessionId == sessionToken && self.activeMailId == targetMailId {
@@ -378,7 +380,7 @@ public final class HUDViewModel: ObservableObject {
                             current.replySuggestions = suggestions
                             current.isSummaryLoading = false
 
-                            let cacheKey = MailCacheService.makeCacheKey(mailId: targetMailId, content: targetContent, targetLang: targetLang)
+                            let cacheKey = MailCacheService.makeCacheKey(mailId: targetMailId, content: targetContent, targetLang: targetLang, fingerprint: fingerprint)
                             MailCacheService.shared.set(key: cacheKey, message: current, targetLang: targetLang)
 
                             if self.activeSessionId == sessionToken && self.activeMailId == targetMailId {
@@ -388,7 +390,7 @@ public final class HUDViewModel: ObservableObject {
                     }
                 )
 
-                let cacheKey = MailCacheService.makeCacheKey(mailId: targetMailId, content: targetContent, targetLang: targetLang)
+                let cacheKey = MailCacheService.makeCacheKey(mailId: targetMailId, content: targetContent, targetLang: targetLang, fingerprint: fingerprint)
                 MailCacheService.shared.set(key: cacheKey, message: finalResult, targetLang: targetLang)
 
                 if self.activeSessionId == sessionToken && self.activeMailId == targetMailId {

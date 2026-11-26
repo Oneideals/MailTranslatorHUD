@@ -44,14 +44,41 @@ public final class MailCacheService: @unchecked Sendable {
         self.maxMemoryCapacity = maxMemoryCapacity
     }
 
-    /// 根据邮件唯一标识、正文完整内容与目标语言生成安全的 SHA256 唯一缓存 Key（亦作为文件名）
-    public static func makeCacheKey(mailId: String, content: String, targetLang: TargetLanguage) -> String {
-        let raw = "\(mailId)_\(content)_\(targetLang.rawValue)"
+    /// 缓存键的字段分隔符：不可见控制字符 U+001F（Unit Separator）。
+    /// 用它而不是 "_" 之类的可打印字符，保证字段边界不会被「拼接串恰好相同」绕过
+    /// （如 mailId="ab" + content="c" 与 mailId="a" + content="bc" 必须得到不同的键）。
+    private static let cacheKeyFieldSeparator = "\u{1f}"
+
+    /// 根据邮件唯一标识、正文完整内容、目标语言与翻译指纹生成安全的 SHA256 唯一缓存 Key（亦作为文件名）
+    /// 指纹含 provider / 模型 / 提示词版本，三者任一变化都会换键，旧译文不会被误命中。
+    public static func makeCacheKey(
+        mailId: String,
+        content: String,
+        targetLang: TargetLanguage,
+        fingerprint: TranslationFingerprint
+    ) -> String {
+        let raw = [
+            mailId,
+            content,
+            targetLang.rawValue,
+            fingerprint.providerRaw,
+            fingerprint.model,
+            fingerprint.promptVersion
+        ].joined(separator: cacheKeyFieldSeparator)
+
         if let data = raw.data(using: .utf8) {
             let hash = SHA256.hash(data: data)
             return hash.compactMap { String(format: "%02x", $0) }.joined()
         }
-        return "\(mailId)_\(content.hashValue)_\(targetLang.rawValue)"
+        // UTF-8 编码失败（理论上不会发生）时的兜底键：同样保留全部字段，仍能区分 provider / 模型 / 提示词版本
+        return [
+            mailId,
+            "\(content.hashValue)",
+            targetLang.rawValue,
+            fingerprint.providerRaw,
+            fingerprint.model,
+            fingerprint.promptVersion
+        ].joined(separator: "_")
     }
 
     /// 尝试读取已翻译的邮件对象（先查 L1 内存，未命中查 L2 磁盘）

@@ -237,7 +237,13 @@ public final class TranslationService: Sendable {
         onSummaryUpdate: @Sendable @escaping (String?, [String], [ReplySuggestion]) -> Void
     ) async throws -> EmailMessage {
         // 1. 检查 LRU 内存缓存（0ms 秒开）
-        let cacheKey = MailCacheService.makeCacheKey(mailId: message.id, content: message.rawContent, targetLang: targetLang)
+        //    键含 provider / 模型指纹：换模型后同一封邮件不会再命中上一模型的旧译文
+        let cacheKey = MailCacheService.makeCacheKey(
+            mailId: message.id,
+            content: message.rawContent,
+            targetLang: targetLang,
+            fingerprint: TranslationFingerprint(config: config)
+        )
         if let cached = MailCacheService.shared.get(key: cacheKey) {
             for (index, para) in cached.paragraphs.enumerated() {
                 if let trans = para.translated {

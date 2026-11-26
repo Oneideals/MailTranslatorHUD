@@ -18,6 +18,10 @@ let package = Package(
             name: "MailTranslatorHUD",
             dependencies: [],
             path: "Sources/MailTranslatorHUD"
+        ),
+        .testTarget(
+            name: "MailTranslatorHUDTests",
+            dependencies: ["MailTranslatorHUD"]
         )
     ]
 )

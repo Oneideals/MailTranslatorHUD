@@ -10,12 +10,21 @@ public final class HUDViewModel: ObservableObject {
     @Published public var totalParagraphsCount: Int = 0
     /// 实际引擎与用户所选不一致时的一句话（如「系统翻译不可用，已回退到 DeepSeek」）
     @Published public var effectiveEngineNotice: String? = nil
+    /// 这一封是不是被整封降级回了原文（`TranslationOutcome.degradedToOriginal`）
+    ///
+    /// 与上一个字段分工不同：`effectiveEngineNotice` 是「本该离线却用了在线」那类提醒，
+    /// 本字段是「根本没有译文」。读数行靠它分辨「翻译就绪」与「翻译失败，已显示原文」——
+    /// 两者都是 `.success`，对用户却是完全相反的事。
+    @Published public var isDegradedResult: Bool = false
 
     private var currentTranslationTask: Task<Void, Never>? = nil
 
     public init() {}
 
     public var statusIndicatorColor: Color {
+        // 降级不能亮绿灯：整封一个字都没翻，绿色圆点会把它读成成功。
+        // 用橙色而不是红色：翻译没崩，只是没成功，用户该做的是重试。
+        if isDegradedResult, status == .success { return .orange }
         switch status {
         case .idle: return .secondary
         case .waitingForSelection: return .blue
@@ -42,6 +51,12 @@ public final class HUDViewModel: ObservableObject {
                 return "正在连接翻译引擎..."
             }
         case .success:
+            // 整封降级时不能说「翻译就绪」：那是把一次失败读成成功，用户再也不会去点重试。
+            // 这句话本身就是重试入口的指路牌（「点击重新翻译」）。
+            if isDegradedResult, let notice = effectiveEngineNotice {
+                let count = email?.paragraphs.count ?? totalParagraphsCount
+                return count > 0 ? "\(notice) (共 \(count) 段)" : notice
+            }
             if let mail = email, TranslationService.isChineseText(mail.rawContent) {
                 let count = mail.paragraphs.count
                 return count > 0 ? "当前邮件为中文，无需翻译 (共 \(count) 段)" : "当前邮件为中文，无需翻译"
@@ -81,6 +96,26 @@ public final class HUDViewModel: ObservableObject {
         )
     }
 
+    /// 只有「这一封真的拿到了译文」才允许写缓存
+    ///
+    /// 降级（整封回退原文）时 `translated` 与 `original` 逐字节相同：写进缓存，用户重开这封邮件
+    /// 就是 0ms 命中，翻译永远不会再发生，而界面还会写着「翻译就绪」。
+    /// 服务侧的写入已经按同一条件挡住了，这里是另一半 —— HUD 在回调里自己写的那几处。
+    private func writeCache(
+        message: EmailMessage,
+        mailId: String,
+        content: String,
+        targetLang: TargetLanguage,
+        effective: EffectiveEngineSlot
+    ) {
+        guard !effective.isDegraded else { return }
+        MailCacheService.shared.set(
+            key: cacheKey(forMail: mailId, content: content, targetLang: targetLang, effective: effective),
+            message: message,
+            targetLang: targetLang
+        )
+    }
+
     public func triggerTranslation(settings: AppSettings) {
         let sessionToken = UUID()
         self.activeSessionId = sessionToken
@@ -97,6 +132,7 @@ public final class HUDViewModel: ObservableObject {
         // 落不到 provider 那一格（否则一次失败的系统翻译会把未翻译的原文锁进系统翻译的缓存槽）
         let effective = EffectiveEngineSlot(providerFingerprint: fingerprint)
         effectiveEngineNotice = nil
+        isDegradedResult = false
         currentTranslationTask = Task { [weak self] in
             guard let self = self else { return }
             do {
@@ -204,8 +240,14 @@ public final class HUDViewModel: ObservableObject {
                             // 核心收益：后台即使被切走也静默写回缓存，等用户切回瞬间秒开！
                             // 键必须用实际引擎指纹：系统翻译失败时这一封一个字都没译，
                             // 写进系统翻译那一格会让前端拦截永远命中这份未翻译文本。
-                            let cacheKey = self.cacheKey(forMail: rawData.id, content: rawData.content, targetLang: targetLang, effective: effective)
-                            MailCacheService.shared.set(key: cacheKey, message: workingMail, targetLang: targetLang)
+                            // 降级（整封回退原文）时 `writeCache` 会直接拒写：那种「译文」就是原文。
+                            self.writeCache(
+                                message: workingMail,
+                                mailId: rawData.id,
+                                content: rawData.content,
+                                targetLang: targetLang,
+                                effective: effective
+                            )
 
                             if self.activeSessionId == sessionToken && self.activeMailId == rawData.id {
                                 if var cur = self.email, index < cur.paragraphs.count {
@@ -237,8 +279,13 @@ public final class HUDViewModel: ObservableObject {
                             workingMail.replySuggestions = suggestions
                             workingMail.isSummaryLoading = false
 
-                            let cacheKey = self.cacheKey(forMail: rawData.id, content: rawData.content, targetLang: targetLang, effective: effective)
-                            MailCacheService.shared.set(key: cacheKey, message: workingMail, targetLang: targetLang)
+                            self.writeCache(
+                                message: workingMail,
+                                mailId: rawData.id,
+                                content: rawData.content,
+                                targetLang: targetLang,
+                                effective: effective
+                            )
 
                             if self.activeSessionId == sessionToken && self.activeMailId == rawData.id {
                                 self.email = workingMail
@@ -256,10 +303,27 @@ public final class HUDViewModel: ObservableObject {
                         Task { @MainActor [weak self] in
                             self?.effectiveEngineNotice = notice
                         }
+                    },
+                    onOutcome: { outcome in
+                        // 降级不是「内部小插曲」：先记进槽位（缓存写入要看它），再把那句话摆到读数行。
+                        // 顺序反过来就会漏掉最先那几段 —— 逐段回调紧跟在这之后。
+                        effective.publishOutcome(outcome)
+                        guard let notice = outcome.notice else { return }
+                        Task { @MainActor [weak self] in
+                            self?.effectiveEngineNotice = notice
+                            self?.isDegradedResult = true
+                        }
                     }
                 )
 
-                MailCacheService.shared.set(key: self.cacheKey(forMail: rawData.id, content: rawData.content, targetLang: targetLang, effective: effective), message: finalResult, targetLang: targetLang)
+                // 同一条规矩落到最后一次写入：降级结果整体不落缓存
+                self.writeCache(
+                    message: finalResult,
+                    mailId: rawData.id,
+                    content: rawData.content,
+                    targetLang: targetLang,
+                    effective: effective
+                )
 
                 if self.activeSessionId == sessionToken && self.activeMailId == rawData.id {
                     self.email = finalResult
@@ -305,6 +369,7 @@ public final class HUDViewModel: ObservableObject {
         // 与首次翻译同一套：缓存写入按实际引擎指纹，不按 provider
         let effective = EffectiveEngineSlot(providerFingerprint: fingerprint)
         effectiveEngineNotice = nil
+        isDegradedResult = false
 
         // 🎯 核心交互：用户点击「重新翻译/刷新」，强制废弃旧缓存，重新触发大模型翻译并覆盖
         let cacheKey = MailCacheService.makeCacheKey(mailId: targetMailId, content: targetContent, targetLang: targetLang, fingerprint: fingerprint)
@@ -364,6 +429,9 @@ public final class HUDViewModel: ObservableObject {
                     message: current,
                     targetLang: targetLang,
                     config: config,
+                    // force：用户点的是「重新翻译」，不是「再看一眼」。三处缓存读都要让开，
+                    // 否则上面那个 delete 白删（真正的旧译文在另一格指纹里），点击看起来没反应。
+                    force: true,
                     onParagraphChunk: { [weak self] index, chunk in
                         Task { @MainActor [weak self] in
                             guard let self = self else { return }
@@ -392,8 +460,13 @@ public final class HUDViewModel: ObservableObject {
                                 current.paragraphs[index].isLoading = false
                             }
 
-                            let cacheKey = self.cacheKey(forMail: targetMailId, content: targetContent, targetLang: targetLang, effective: effective)
-                            MailCacheService.shared.set(key: cacheKey, message: current, targetLang: targetLang)
+                            self.writeCache(
+                                message: current,
+                                mailId: targetMailId,
+                                content: targetContent,
+                                targetLang: targetLang,
+                                effective: effective
+                            )
 
                             if self.activeSessionId == sessionToken && self.activeMailId == targetMailId {
                                 if var cur = self.email, index < cur.paragraphs.count {
@@ -425,8 +498,13 @@ public final class HUDViewModel: ObservableObject {
                             current.replySuggestions = suggestions
                             current.isSummaryLoading = false
 
-                            let cacheKey = self.cacheKey(forMail: targetMailId, content: targetContent, targetLang: targetLang, effective: effective)
-                            MailCacheService.shared.set(key: cacheKey, message: current, targetLang: targetLang)
+                            self.writeCache(
+                                message: current,
+                                mailId: targetMailId,
+                                content: targetContent,
+                                targetLang: targetLang,
+                                effective: effective
+                            )
 
                             if self.activeSessionId == sessionToken && self.activeMailId == targetMailId {
                                 self.email = current
@@ -443,13 +521,24 @@ public final class HUDViewModel: ObservableObject {
                         Task { @MainActor [weak self] in
                             self?.effectiveEngineNotice = notice
                         }
+                    },
+                    onOutcome: { outcome in
+                        effective.publishOutcome(outcome)
+                        guard let notice = outcome.notice else { return }
+                        Task { @MainActor [weak self] in
+                            self?.effectiveEngineNotice = notice
+                            self?.isDegradedResult = true
+                        }
                     }
                 )
 
-                MailCacheService.shared.set(
-                    key: self.cacheKey(forMail: targetMailId, content: targetContent, targetLang: targetLang, effective: effective),
+                // 降级结果整体不落缓存（与首次翻译同一条规矩）
+                self.writeCache(
                     message: finalResult,
-                    targetLang: targetLang
+                    mailId: targetMailId,
+                    content: targetContent,
+                    targetLang: targetLang,
+                    effective: effective
                 )
 
                 if self.activeSessionId == sessionToken && self.activeMailId == targetMailId {

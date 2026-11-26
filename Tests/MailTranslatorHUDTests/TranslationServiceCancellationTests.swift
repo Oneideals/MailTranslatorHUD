@@ -167,7 +167,11 @@ final class TranslationServiceCancellationTests: XCTestCase {
 
     // MARK: - 真正的批量失败仍然整封回退原文（已批准的降级裁定，防止修取消时把它一起改掉）
 
-    /// 未被取消的批量失败 → 每段译文回退为原文、`isLoading` 置 false、照旧写缓存。
+    /// 未被取消的批量失败 → 每段译文回退为原文、`isLoading` 置 false。
+    ///
+    /// 这条降级本身仍然批准（半译半原文会让双语对照错位），但这**不是**一次成功：
+    /// 自修复轮 3 起它既不落缓存、也必须通过 `onOutcome` 报出降级，
+    /// 那两条由 `TranslationDegradationTests` 钉住；这里只守「回退粒度是整封」。
     func testUncancelledBatchFailureStillFallsBackToOriginal() async throws {
         let config = makeConfig()
         let message = makeMessage()
@@ -195,7 +199,8 @@ final class TranslationServiceCancellationTests: XCTestCase {
             "回退后每段都应停止 loading，否则 UI 会永远转圈"
         )
 
-        // 拒绝在缓存目录里留残留：`set` 的 L2 写入是异步的，先等一拍再删，避免写入落在删除之后
+        // 降级结果本来就不该进缓存（`TranslationDegradationTests` 钉住这一点）；
+        // 这里仍然删一次，避免测试之间互相污染（L2 写入是异步的，先等一拍）
         try? await Task.sleep(nanoseconds: 100_000_000)
         MailCacheService.shared.delete(key: key)
     }

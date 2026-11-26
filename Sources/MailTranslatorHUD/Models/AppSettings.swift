@@ -185,7 +185,7 @@ public class AppSettings: ObservableObject {
     @AppStorage("apiKey") public var apiKey: String = ""
     @AppStorage("modelName") public var modelName: String = "deepseek-chat"
     @AppStorage("agyPath") public var agyPath: String = ""
-    @AppStorage("targetLanguage") public var targetLanguage: TargetLanguage = .zhHans
+    @AppStorage(AppSettings.targetLanguageDefaultsKey) public var targetLanguage: TargetLanguage = .zhHans
     @AppStorage("autoSnapToMailWindow") public var autoSnapToMailWindow: Bool = true
     @AppStorage("keepWindowOnTop") public var keepWindowOnTop: Bool = true
     @AppStorage("autoLinkWithMailApp") public var autoLinkWithMailApp: Bool = true
@@ -197,6 +197,24 @@ public class AppSettings: ObservableObject {
     @AppStorage("llmFallbackModel") public var llmFallbackModel: String = TranslationProvider.deepseek.defaultModel
 
     public init() {}
+
+    /// 目标语言在 `UserDefaults` 里的键
+    ///
+    /// 抽成常量是因为翻译管线要用**非隔离**的方式读它（见 `currentTargetLanguage`）：
+    /// `AppSettings` 是 `@MainActor`，而 `@AppStorage` 的落点就是 `UserDefaults.standard`，
+    /// 两边必须指着同一格，否则「当前目标语言」会出现两个真相。
+    nonisolated public static let targetLanguageDefaultsKey = "targetLanguage"
+
+    /// 「当前」目标语言的非隔离读取口
+    ///
+    /// 为什么不用 `AppSettings.shared.targetLanguage`：那要求 `await` 一次主线程跳转，
+    /// 而调用点就在翻译管线的取消 / 回退判定里 —— 让「要不要取消」这件事去等主线程，
+    /// 正好会在用户改设置的那一瞬间互相等待。
+    /// 读不到（键不存在）时与本类 `@AppStorage` 的默认值一致：`.zhHans`。
+    nonisolated public static var currentTargetLanguage: TargetLanguage {
+        let raw = UserDefaults.standard.string(forKey: targetLanguageDefaultsKey) ?? ""
+        return TargetLanguage(rawValue: raw) ?? .zhHans
+    }
 
     /// 自动探测本地存在的 agy 命令行工具绝对路径
     nonisolated public static func detectLocalAGyPath() -> String? {

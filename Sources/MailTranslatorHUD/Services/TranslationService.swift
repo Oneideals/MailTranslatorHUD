@@ -32,6 +32,36 @@ public enum TranslationEngineError: Error, Equatable {
     case appleSessionUnavailable
 }
 
+/// 一次翻译的结局
+///
+/// 失败在这里不是「抛错走人」，而是一种**必须被看见、且不得落缓存**的结果：
+/// 批量通道整封回退原文时，`translated` 与 `original` 逐字节相同，一旦写进缓存，
+/// 用户重开这封邮件就是 0ms 命中 —— 翻译永远不会再发生，而界面上还写着
+/// 「全部 N 段翻译就绪 (100%)」。所以它不是内部细节，得顺着 `onOutcome` 摆到界面上。
+public enum TranslationOutcome: Sendable, Equatable {
+    /// 拿到了译文（可能来自缓存回放）
+    case translated
+    /// 整封降级为原文：这一封一个字都没翻，`notice` 是要摆到界面上的那句话
+    case degradedToOriginal(notice: String)
+
+    /// 降级时给用户看的那句话
+    ///
+    /// 后半句「点击重新翻译」是刻意的：此刻唯一有用的动作就是重试，
+    /// 提示语不把入口指出来，用户只会盯着原文发愣。
+    public static let degradedToOriginalNotice = "翻译失败，已显示原文 · 点击重新翻译"
+
+    public var isDegraded: Bool {
+        if case .degradedToOriginal = self { return true }
+        return false
+    }
+
+    /// 非降级时为 nil
+    public var notice: String? {
+        if case .degradedToOriginal(let notice) = self { return notice }
+        return nil
+    }
+}
+
 /// 本次翻译实际使用的引擎，以及由它决定的缓存指纹
 public struct EffectiveTranslationEngine: Sendable, Equatable {
     public let engine: TranslationEngine
@@ -78,6 +108,27 @@ public final class EffectiveEngineSlot: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return engine
+    }
+
+    /// 这一次翻译的结局
+    ///
+    /// 与「实际用哪个引擎」同住一个槽位：两者都是「这一封到底发生了什么事」的一部分，
+    /// 而 HUD 的每一次缓存写入和读数文案都要同时参照它们。
+    private var outcome: TranslationOutcome = .translated
+
+    public func publishOutcome(_ outcome: TranslationOutcome) {
+        lock.lock()
+        defer { lock.unlock() }
+        self.outcome = outcome
+    }
+
+    /// 整封降级为原文时为 true（这一封一个字都没翻）
+    ///
+    /// 缓存写入必须先问它：降级结果的译文与原文逐字节相同，写进缓存就是「永远不再翻译」。
+    public var isDegraded: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return outcome.isDegraded
     }
 }
 
@@ -305,23 +356,33 @@ public final class TranslationService: Sendable {
     // MARK: - 核心逐段流水线流式翻译
 
     /// - Parameters:
+    ///   - force: 用户显式要求重翻（「重新翻译 / 刷新」）时为 true：三处缓存读全部让开。
+    ///     只删 provider 那一格是不够的 —— 系统翻译失败后的回退译文存在另一格
+    ///     （回退标记 / 实际引擎指纹），不跳过就会被瞬间重放回来，
+    ///     「重新翻译」变成一次什么都没做的点击。
     ///   - onEffectiveEngine: 每次「本次实际用哪个引擎」确定 / 变化时回调一次（含系统翻译失败后的回退）。
     ///     缓存键必须由它决定，不能由 provider 决定，详见 `EffectiveEngineSlot`。
+    ///   - onOutcome: 只在「整封降级为原文」时回调一次（正常翻译不回调）。
+    ///     必须早于任何逐段回调：HUD 就是在逐段回调里写缓存的，晚一步就是「失败已落盘」。
     public func translateEmailSegmentStreaming(
         message: EmailMessage,
         targetLang: TargetLanguage,
         config: TranslationConfig,
+        force: Bool = false,
         onParagraphChunk: @Sendable @escaping (Int, String) -> Void,
         onParagraphComplete: @Sendable @escaping (Int, String) -> Void,
         onProgressUpdate: @Sendable @escaping (Int, Int) -> Void,
         onSummaryUpdate: @Sendable @escaping (String?, [String], [ReplySuggestion]) -> Void,
-        onEffectiveEngine: @Sendable @escaping (EffectiveTranslationEngine) -> Void = { _ in }
+        onEffectiveEngine: @Sendable @escaping (EffectiveTranslationEngine) -> Void = { _ in },
+        onOutcome: @Sendable @escaping (TranslationOutcome) -> Void = { _ in }
     ) async throws -> EmailMessage {
         // 1. 检查 LRU 内存缓存（0ms 秒开）
         //    键含 provider / 模型指纹：换模型后同一封邮件不会再命中上一模型的旧译文
         let providerFingerprint = TranslationFingerprint(config: config)
         let providerCacheKey = Self.cacheKey(for: message, targetLang: targetLang, fingerprint: providerFingerprint)
-        if let cached = MailCacheService.shared.get(key: providerCacheKey) {
+        //    force 时这层拦截也要让开：用户点「重新翻译」就是要重新发请求，
+        //    否则一次失败的演示 / 回退译文会被原地重放，看起来像点击没生效。
+        if !force, let cached = MailCacheService.shared.get(key: providerCacheKey) {
             return replayCached(
                 cached,
                 onParagraphComplete: onParagraphComplete,
@@ -345,7 +406,8 @@ public final class TranslationService: Sendable {
 
         // 4. 实际引擎与 provider 不一致时（系统翻译不可用 / 没配 Key），再按实际引擎那一格拦一次：
         //    否则每次触发都要重跑一遍（演示模式甚至会重新打字机回放一遍）
-        if effective.fingerprint != providerFingerprint,
+        if !force,
+           effective.fingerprint != providerFingerprint,
            let cached = MailCacheService.shared.get(key: cacheKey) {
             return replayCached(
                 cached,
@@ -367,12 +429,21 @@ public final class TranslationService: Sendable {
                     onParagraphChunk: onParagraphChunk,
                     onParagraphComplete: onParagraphComplete,
                     onProgressUpdate: onProgressUpdate,
-                    onSummaryUpdate: onSummaryUpdate
+                    onSummaryUpdate: onSummaryUpdate,
+                    onOutcome: onOutcome
                 )
             } catch {
                 // 用户切走邮件不是「系统翻译失败」：取消必须原样上抛，交给调用方静默结束。
                 // 把取消当成失败去回退 LLM，等于每次切换邮件都白跑一轮请求。
                 if Task.isCancelled || error is CancellationError {
+                    throw CancellationError()
+                }
+
+                // 目标语言在途中被改掉时，系统翻译的会话必然作废，报出来的正是 `appleSessionUnavailable`。
+                // 那不是「系统翻译不可用」：用户马上就会用新语言重翻一次，手里这份是要丢弃的。
+                // 当成降级处理，等于为一次注定白跑的翻译再发一轮付费请求，提示还会指向错误的原因。
+                // 判据用「当前设置」而不是某个缓存的快照：设置页写的就是 `UserDefaults` 里那一格。
+                if Self.targetLanguageDrifted(requested: targetLang, current: AppSettings.currentTargetLanguage) {
                     throw CancellationError()
                 }
 
@@ -396,7 +467,8 @@ public final class TranslationService: Sendable {
                     targetLang: targetLang,
                     fingerprint: fallbackEffective.fingerprint
                 )
-                if let cached = MailCacheService.shared.get(key: fallbackCacheKey) {
+                // force 时连回退那一格也不许重放：这正是「重新翻译后旧回退译文又回来了」的来路。
+                if !force, let cached = MailCacheService.shared.get(key: fallbackCacheKey) {
                     return replayCached(
                         cached,
                         onParagraphComplete: onParagraphComplete,
@@ -413,7 +485,8 @@ public final class TranslationService: Sendable {
                     onParagraphChunk: onParagraphChunk,
                     onParagraphComplete: onParagraphComplete,
                     onProgressUpdate: onProgressUpdate,
-                    onSummaryUpdate: onSummaryUpdate
+                    onSummaryUpdate: onSummaryUpdate,
+                    onOutcome: onOutcome
                 )
             }
 
@@ -427,7 +500,8 @@ public final class TranslationService: Sendable {
                 onParagraphChunk: onParagraphChunk,
                 onParagraphComplete: onParagraphComplete,
                 onProgressUpdate: onProgressUpdate,
-                onSummaryUpdate: onSummaryUpdate
+                onSummaryUpdate: onSummaryUpdate,
+                onOutcome: onOutcome
             )
         }
     }
@@ -600,6 +674,57 @@ public final class TranslationService: Sendable {
         }
     }
 
+    /// 请求的目标语言与**当前**设置是否已经不一致
+    ///
+    /// 用户改目标语言会让系统翻译的会话作废（`AppDelegate` 换宿主视图），于是正在飞的那次翻译
+    /// 以 `appleSessionUnavailable` 失败。那并不是「系统翻译不可用」：用户马上就会用新语言重翻一次，
+    /// 手里这份是要丢弃的。当成降级处理，等于为一次注定白跑的翻译再发一轮付费请求，
+    /// 还会把提示引到「系统翻译不可用」这个错误的原因上。
+    ///
+    /// 拿纯函数做判定，是为了能在没有语言包、没有网络的机器上把两个分支都钉死。
+    public static func targetLanguageDrifted(
+        requested: TargetLanguage,
+        current: TargetLanguage
+    ) -> Bool {
+        requested != current
+    }
+
+    /// 按 `TypewriterPlan` 的节奏回放一段文本，并在每一块之前响应取消
+    ///
+    /// 四条通道（系统翻译 / 大模型 / AGy / 演示）共用这一份，原因有两个：
+    /// 1. 回放时长必须封顶：逐字 10~12ms 时一段 3000 字要打 30~36 秒，
+    ///    而演示模式正是「选了系统翻译但没装语言包 / 没配 Key」的落点，
+    ///    长邮件能把浮窗拖住几分钟；
+    /// 2. 取消必须能在回放中途生效：原来的 `try? await Task.sleep` 把取消错误吞掉了，
+    ///    用户切走邮件后回放还在继续，末尾还把这份结果写进缓存。
+    ///
+    /// 切块不丢字、不改顺序：`chunks` 拼接回去与入参逐字符一致。
+    public static func replayTypewriter(
+        _ text: String,
+        onChunk: (String) -> Void
+    ) async throws {
+        let plan = TypewriterPlan.make(characterCount: text.count)
+        for chunk in plan.chunks(of: text) {
+            try Task.checkCancellation()
+            try? await Task.sleep(nanoseconds: plan.delayNanos)
+            onChunk(chunk)
+        }
+    }
+
+    /// 把被吞掉的批量失败写进系统日志
+    ///
+    /// 降级那条 `catch` 只把译文换成原文，错误对象原本被整个丢掉：线上用户只看到「失败，
+    /// 已显示原文」，而 401 / 429 / 超时 / 结构不对在排障时是完全不同的四个故事。
+    private static func logDegradedBatch(_ error: Error, config: TranslationConfig, paragraphCount: Int) {
+        NSLog(
+            "[MailTranslatorHUD] 段落批量翻译失败，整封降级为原文：provider=%@ model=%@ paragraphs=%d error=%@",
+            config.provider.rawValue,
+            config.modelName,
+            paragraphCount,
+            String(describing: error)
+        )
+    }
+
     /// 用 NaturalLanguage 猜原文语言，供系统翻译的可用性探测使用
     ///
     /// 猜不出来（空文本 / 无文字内容）就返回 nil：宁可判「系统翻译不可用」去回退 LLM，
@@ -666,7 +791,8 @@ public final class TranslationService: Sendable {
         onParagraphChunk: @Sendable @escaping (Int, String) -> Void,
         onParagraphComplete: @Sendable @escaping (Int, String) -> Void,
         onProgressUpdate: @Sendable @escaping (Int, Int) -> Void,
-        onSummaryUpdate: @Sendable @escaping (String?, [String], [ReplySuggestion]) -> Void
+        onSummaryUpdate: @Sendable @escaping (String?, [String], [ReplySuggestion]) -> Void,
+        onOutcome: @Sendable @escaping (TranslationOutcome) -> Void
     ) async throws -> EmailMessage {
         switch engine {
         case .mock:
@@ -699,7 +825,8 @@ public final class TranslationService: Sendable {
                 onParagraphChunk: onParagraphChunk,
                 onParagraphComplete: onParagraphComplete,
                 onProgressUpdate: onProgressUpdate,
-                onSummaryUpdate: onSummaryUpdate
+                onSummaryUpdate: onSummaryUpdate,
+                onOutcome: onOutcome
             )
         case .appleSystem:
             #if canImport(Translation)
@@ -749,7 +876,8 @@ public final class TranslationService: Sendable {
         onParagraphChunk: @Sendable @escaping (Int, String) -> Void,
         onParagraphComplete: @Sendable @escaping (Int, String) -> Void,
         onProgressUpdate: @Sendable @escaping (Int, Int) -> Void,
-        onSummaryUpdate: @Sendable @escaping (String?, [String], [ReplySuggestion]) -> Void
+        onSummaryUpdate: @Sendable @escaping (String?, [String], [ReplySuggestion]) -> Void,
+        onOutcome: @Sendable @escaping (TranslationOutcome) -> Void
     ) async throws -> EmailMessage {
         var updatedMessage = message
         let totalCount = message.paragraphs.count
@@ -772,6 +900,8 @@ public final class TranslationService: Sendable {
         // 既避开 provider 的并发限流，也把「N 次模型冷启动」压成 3 次。
         // 批内段号必须一一对应，由 BatchTranslation.alignedTexts 校验；任一批不可用即整体回退原文。
         let translatedTexts: [String]
+        // 这一次是不是「整封降级为原文」：它决定了要不要发 `onOutcome`，以及能不能落缓存
+        var isDegraded = false
         do {
             translatedTexts = try await BatchTranslation.translate(
                 paragraphs: message.paragraphs.map(\.original),
@@ -788,7 +918,16 @@ public final class TranslationService: Sendable {
 
             // 与原有逐段 catch 的语义一致：真正拿不到译文的段落回退为原文。
             // 半译半原文会让双语对照错位，所以整批失败即整封回退。
+            // 但「整封回退」不能默默发生：它必须被报成一种结果，而不是被当成 TranslationSuccess。
+            Self.logDegradedBatch(error, config: config, paragraphCount: totalCount)
+            isDegraded = true
             translatedTexts = message.paragraphs.map(\.original)
+        }
+
+        // 降级必须在回放**之前**报出去：HUD 的缓存写入就在 `onParagraphComplete` 里，
+        // 晚一步就是「失败已落盘」，而这份「译文」与原文逐字节相同，重开邮件就是 0ms 命中。
+        if isDegraded {
+            onOutcome(.degradedToOriginal(notice: TranslationOutcome.degradedToOriginalNotice))
         }
 
         // 展现层：译文已一次性批量就绪，这里只负责按顺序丝滑打字涌现
@@ -804,9 +943,8 @@ public final class TranslationService: Sendable {
             // 按块平滑打字流出（10ms/块，单段最多 150 块 = 1.5 秒）。
             // 逐字 10ms 时一段 3000 字要打 30 秒，整封长邮件能拖到几分钟；切块后节奏封顶，
             // 短段落仍逐字涌现。切块不丢字、不改顺序，回放拼接回去与 `transText` 逐字符一致。
-            let plan = TypewriterPlan.make(characterCount: transText.count)
-            for chunk in plan.chunks(of: transText) {
-                try? await Task.sleep(nanoseconds: plan.delayNanos)
+            // 按块平滑打字流出（单段最多 150 块 ≈ 1.5 秒），块粒度可取消。
+            try await Self.replayTypewriter(transText) { chunk in
                 onParagraphChunk(index, chunk)
             }
 
@@ -830,7 +968,11 @@ public final class TranslationService: Sendable {
         // 途中被取消时同样不落缓存：此时消息里可能就是「回退的原文」，
         // 一旦持久化，用户重开这封邮件就是 0ms 缓存命中，翻译永远不再发生。
         try Task.checkCancellation()
-        MailCacheService.shared.set(key: cacheKey, message: updatedMessage, targetLang: targetLang)
+        // 降级时一个字都没翻：这份「译文」与原文逐字节相同，写进缓存就是永远不再翻译。
+        // 写不写缓存是这里唯一能约束的地方 —— 回调已经发出去了，HUD 那边的抑制只能治界面。
+        if !isDegraded {
+            MailCacheService.shared.set(key: cacheKey, message: updatedMessage, targetLang: targetLang)
+        }
         return updatedMessage
     }
 
@@ -948,10 +1090,9 @@ public final class TranslationService: Sendable {
                 ? translatedTexts[index]
                 : updated.paragraphs[index].original
 
-            let plan = TypewriterPlan.make(characterCount: transText.count)
-            for chunk in plan.chunks(of: transText) {
-                try Task.checkCancellation()
-                try? await Task.sleep(nanoseconds: plan.delayNanos)
+            // 按块平滑打字涌现（单段最多 150 块 ≈ 1.5 秒），块粒度可取消。
+            // 与大模型 / 离线通道共用同一份节奏与取消语义（`replayTypewriter`）。
+            try await Self.replayTypewriter(transText) { chunk in
                 onParagraphChunk(index, chunk)
             }
 
@@ -1242,15 +1383,19 @@ public final class TranslationService: Sendable {
         let totalCount = message.paragraphs.count
 
         for i in 0..<totalCount {
+            // 与在线通道同一条不变量：回放期间每一块都要能被打断，
+            // 否则取消后仍把结果一段段推给已经切走的界面，并在末尾写进缓存。
+            try Task.checkCancellation()
             onProgressUpdate(i + 1, totalCount)
             let orig = updated.paragraphs[i].original
             let prefix = "[译文 - \(targetLang.displayName)] "
             let fullTrans = prefix + orig
 
-            // 模拟平滑逐字打字机流式输出
-            for char in fullTrans {
-                try? await Task.sleep(nanoseconds: 12_000_000) // 12ms 逐字涌出
-                onParagraphChunk(i, String(char))
+            // 模拟平滑打字机流式输出：与大模型 / 系统翻译通道共用 `TypewriterPlan` 的封顶节奏。
+            // 原本是 12ms/字，一段 3000 字要打 36 秒；而演示模式正是「选了系统翻译但没语言包、
+            // 也没配 Key」的落点，长邮件能把浮窗拖住几分钟。
+            try await Self.replayTypewriter(fullTrans) { chunk in
+                onParagraphChunk(i, chunk)
             }
 
             updated.paragraphs[i].translated = fullTrans
@@ -1281,6 +1426,8 @@ public final class TranslationService: Sendable {
         updated.isSummaryLoading = false
 
         onSummaryUpdate(updated.summary, updated.actionItems, updated.replySuggestions)
+        // 上一步回放里已经逐块看过取消位；这里再确认一次，避免取消后仍把结果写进缓存
+        try Task.checkCancellation()
         MailCacheService.shared.set(key: cacheKey, message: updated, targetLang: targetLang)
         return updated
     }
@@ -1336,13 +1483,15 @@ public final class TranslationService: Sendable {
 
         // 核心：严格一段一段推进，文字一段一段如打字机涌出！
         for i in 0..<totalCount {
+            // 回放里每一块都可取消（与演示 / 在线通道同一份语义）
+            try Task.checkCancellation()
             onProgressUpdate(i + 1, totalCount)
             let transText = parsedParagraphs[i] ?? updated.paragraphs[i].original
 
-            // 逐字平滑打字流出（10ms/字），每一字立刻驱动界面更新
-            for char in transText {
-                try? await Task.sleep(nanoseconds: 10_000_000)
-                onParagraphChunk(i, String(char))
+            // 平滑打字流出：原本是 10ms/字，一段 3000 字要打 30 秒。
+            // 切块后节奏封顶 1.5 秒，且取消在块粒度生效。
+            try await Self.replayTypewriter(transText) { chunk in
+                onParagraphChunk(i, chunk)
             }
 
             updated.paragraphs[i].translated = transText
@@ -1382,6 +1531,7 @@ public final class TranslationService: Sendable {
             }
         }
 
+        try Task.checkCancellation()
         MailCacheService.shared.set(key: cacheKey, message: updated, targetLang: targetLang)
         return updated
     }

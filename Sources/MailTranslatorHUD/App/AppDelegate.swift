@@ -185,6 +185,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         #endif
     }
 
+    // 下面这个方法必须与上面那段一起待在 `#if canImport(Translation)` 里：
+    // 它引用的 `TranslationSessionHostView` 本身只在 `canImport(Translation)` 时存在。
+    // 少了这层守卫，在不提供 Translation 框架的 SDK 上会直接变成「找不到类型」的编译错误；
+    // 这点只能靠「把 canImport 强制成 false 再编译一次」的探针才看得出来。
+    #if canImport(Translation)
     /// 把宿主视图装进隐藏窗口（或只换 rootView）
     ///
     /// 单独抽出来是为了让「先作废旧会话、再装新视图」这个顺序在一处就看得见，
@@ -200,6 +205,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             hostWindow.contentView = NSHostingView(rootView: hostView)
         }
     }
+    #endif
 
     public func applicationWillTerminate(_ notification: Notification) {
         MailWatcherService.shared.stopObserving()

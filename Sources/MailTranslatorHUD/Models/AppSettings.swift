@@ -60,6 +60,29 @@ public enum TranslationProvider: String, CaseIterable, Identifiable, Codable, Se
         }
     }
 
+    /// 把任意端点字符串收敛成「真能拼出请求 URL」的那一个
+    ///
+    /// 空串在 `LLMClient.chatCompletionsURL(from:provider:)` 里必然返回 nil，请求会以
+    /// `URLError(.badURL)` 失败。档案里存着空端点（手改 plist / 切换 provider 时被重置）
+    /// 与没填是同一件事，一律回落该 provider 的默认端点。
+    public func usableEndpoint(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? defaultBaseURL : trimmed
+    }
+
+    /// 把任意模型字符串收敛成「真能发给 HTTP 接口」的那一个
+    ///
+    /// `system-on-device` 是系统翻译在缓存指纹里的稳定标识（见 `defaultModel`），不是模型名。
+    /// 它一旦被记进回退档案，回退请求就会带着 `"model": "system-on-device"` 发出去，
+    /// 接口回 HTTP 400 —— 整封邮件静默退化成原文。所以空串与它一律按「没填」处理。
+    public func usableModelName(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != TranslationProvider.appleSystem.defaultModel else {
+            return defaultModel
+        }
+        return trimmed
+    }
+
     /// 界面文案里用的短名（如「系统翻译不可用，已回退到 DeepSeek」）
     public var displayShortName: String {
         switch self {
@@ -219,32 +242,46 @@ public class AppSettings: ObservableObject {
     /// 否则（系统翻译 / AGy / 演示）用上次离开 HTTP provider 时记下的那一套。
     public func llmFallbackProfile() -> LLMFallbackProfile {
         if provider.requiresAPIKey {
-            return LLMFallbackProfile(provider: provider, endpoint: apiEndpoint, model: modelName)
+            return LLMFallbackProfile(
+                provider: provider,
+                endpoint: provider.usableEndpoint(apiEndpoint),
+                model: provider.usableModelName(modelName)
+            )
         }
 
         // 存档里只会写入 requiresAPIKey 的 provider；真读到别的值（旧偏好 / 手改 plist）也修回
         // DeepSeek —— 否则回退请求拿着空端点会直接抛 URLError(.badURL)，又退回「整封原文」那条老路。
         let storedProvider: TranslationProvider = llmFallbackProvider.requiresAPIKey ? llmFallbackProvider : .deepseek
-        let endpoint = llmFallbackEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
-        let model = llmFallbackModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 读到脏值也不能原样发出去：旧版本曾在档案里留下 `system-on-device`，空串同理。
         return LLMFallbackProfile(
             provider: storedProvider,
-            endpoint: endpoint.isEmpty ? storedProvider.defaultBaseURL : endpoint,
-            model: model.isEmpty ? storedProvider.defaultModel : model
+            endpoint: storedProvider.usableEndpoint(llmFallbackEndpoint),
+            model: storedProvider.usableModelName(llmFallbackModel)
         )
     }
 
-    public func resetToDefaults(for newProvider: TranslationProvider) {
-        // 离开一个需要 HTTP 的 provider 之前，先把当时那套端点/模型记进回退档案。
-        // 系统翻译的端点按定义是空串（本机完成，没有可填的 HTTP 端点），一旦被重置，
-        // 回退到 LLM 就再也拼不出可用的请求 URL —— 整封邮件会静默退化成原文。
-        if self.provider.requiresAPIKey {
-            llmFallbackProvider = self.provider
-            llmFallbackEndpoint = apiEndpoint
-            llmFallbackModel = modelName
-        }
+    /// 切换服务商：先把**离开的那个** provider 的大模型配置记进回退档案，再重置成新 provider 的默认值
+    ///
+    /// `previousProvider` 必须由调用方从 `.onChange` 的 `oldValue` 传进来。SwiftUI 的 `Picker` 绑定
+    /// `$settings.provider` 会**先**把新值写进 `@AppStorage`，`.onChange` 才回调；回调里读 `self.provider`
+    /// 已经是**新**那一个，于是：切到系统翻译时 `requiresAPIKey` 为 false，归档整段被跳过（档案永远停在
+    /// 默认值）；反过来切回大模型时归档又会把刚写上的 `system-on-device` 记进去 —— 之后每次回退请求都带着
+    /// 这个假模型名打到 `api.deepseek.com`，HTTP 400，整封邮件静默退化成原文。
+    public func resetToDefaults(for newProvider: TranslationProvider, from previousProvider: TranslationProvider) {
+        archiveFallbackProfile(from: previousProvider)
         self.provider = newProvider
         self.apiEndpoint = newProvider.defaultBaseURL
         self.modelName = newProvider.defaultModel
+    }
+
+    /// 把「离开的那一套」记进回退档案
+    ///
+    /// 只有需要 HTTP 的 provider 才有可记的东西：系统翻译 / AGy / 演示的端点与模型名
+    /// 要么是空串，要么（`system-on-device`）根本不是能发出去的模型名，记进去就是污染档案。
+    private func archiveFallbackProfile(from outgoing: TranslationProvider) {
+        guard outgoing.requiresAPIKey else { return }
+        llmFallbackProvider = outgoing
+        llmFallbackEndpoint = outgoing.usableEndpoint(apiEndpoint)
+        llmFallbackModel = outgoing.usableModelName(modelName)
     }
 }

@@ -32,7 +32,10 @@ struct SettingsView: View {
                         }
                     }
                     .onChange(of: settings.provider) { oldValue, newValue in
-                        settings.resetToDefaults(for: newValue)
+                        // 必须把 oldValue 传进去：Picker 的绑定会**先**把新值写进 @AppStorage，
+                        // `.onChange` 才回调 —— 回调里 `settings.provider` 已经是新的那一个，
+                        // 拿它当「离开的 provider」会把归档记错（切到系统翻译时甚至什么都不记）。
+                        settings.resetToDefaults(for: newValue, from: oldValue)
                     }
 
                     if settings.provider == .agyCLI {

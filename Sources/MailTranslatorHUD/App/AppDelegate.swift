@@ -165,7 +165,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 把宿主视图的目标语言对齐到当前设置，只在真的变了时重建（换 rootView，不换窗口）
     ///
     /// 换窗口会让旧会话失效不说，窗口本身还必须活到 App 退出；换 rootView 就会重新触发
-    /// `.translationTask`，拿到与新语言对应的新会话，旧会话由 store 的 generation 顶掉。
+    /// `.translationTask`，拿到与新语言对应的新会话。
+    ///
+    /// **顺序不能反**：先把 store 里那一代作废，再换 rootView。
+    /// 反过来（先换视图、后作废）会让作废动作落到**新**会话头上：新会话被当场毙掉，
+    /// 之后每次翻译都只能回退（静默失效，比崩溃更难查）。
     private func applyTranslationSessionHostTarget() {
         #if canImport(Translation)
         guard #available(macOS 15.0, *), let hostWindow = translationSessionHostWindow else { return }
@@ -174,13 +178,27 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         guard target != translationSessionHostTarget else { return }
         translationSessionHostTarget = target
 
+        Task { @MainActor in
+            await AppleTranslationSessionStore.shared.invalidate()
+            self.installTranslationSessionHostView(target: target, in: hostWindow)
+        }
+        #endif
+    }
+
+    /// 把宿主视图装进隐藏窗口（或只换 rootView）
+    ///
+    /// 单独抽出来是为了让「先作废旧会话、再装新视图」这个顺序在一处就看得见，
+    /// 不依赖调用方记住两条语句的先后。
+    ///
+    /// 调用点已经做过 `if #available(macOS 15.0, *)`；这里再声明一次，让 macOS 14 目标也能静态可验。
+    @available(macOS 15, *)
+    private func installTranslationSessionHostView(target: TargetLanguage, in hostWindow: NSWindow) {
         let hostView = TranslationSessionHostView(target: target)
         if let hostingView = hostWindow.contentView as? NSHostingView<TranslationSessionHostView> {
             hostingView.rootView = hostView
         } else {
             hostWindow.contentView = NSHostingView(rootView: hostView)
         }
-        #endif
     }
 
     public func applicationWillTerminate(_ notification: Notification) {

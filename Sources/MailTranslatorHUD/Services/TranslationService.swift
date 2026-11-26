@@ -28,8 +28,57 @@ public enum TranslationEngine: Sendable, Equatable {
 public enum TranslationEngineError: Error, Equatable {
     /// 本机（或当前 SDK）根本用不了系统翻译
     case appleSystemUnavailable
-    /// 会话宿主还没交出与本目标语言一致的会话（视图未装载 / 刚切目标语言且一直没等到）
+    /// 会话宿主还没交出与本目标语言一致的会话（视图未装载 / 刚切目标语言且一直没等到 / 会话已被顶掉）
     case appleSessionUnavailable
+}
+
+/// 本次翻译实际使用的引擎，以及由它决定的缓存指纹
+public struct EffectiveTranslationEngine: Sendable, Equatable {
+    public let engine: TranslationEngine
+    public let fingerprint: TranslationFingerprint
+
+    public init(engine: TranslationEngine, fingerprint: TranslationFingerprint) {
+        self.engine = engine
+        self.fingerprint = fingerprint
+    }
+}
+
+/// 「实际使用引擎」的发布口
+///
+/// 为什么不在 HUD 里自己算：HUD 在流式回调里就要写缓存（用户切走邮件再切回来要 0ms 秒开），
+/// 而缓存键只能由**真正产出译文**的引擎决定。系统翻译失败回退 LLM 时，HUD 若继续按 provider
+/// 拼键，回退译文就会写进系统翻译那一格 —— 用户装好语言包之后，前端缓存前置拦截会一直命中
+/// 那份其实没翻译的旧文本，系统翻译永远不会再被尝试。
+/// 服务在分派（以及回退）时调 `publish`，HUD 的每一次写入都读 `cacheFingerprint`。
+public final class EffectiveEngineSlot: @unchecked Sendable {
+    private let lock = NSLock()
+    private var engine: TranslationEngine?
+    private var fingerprint: TranslationFingerprint
+
+    public init(providerFingerprint: TranslationFingerprint) {
+        self.fingerprint = providerFingerprint
+    }
+
+    public func publish(_ effective: EffectiveTranslationEngine) {
+        lock.lock()
+        defer { lock.unlock() }
+        engine = effective.engine
+        fingerprint = effective.fingerprint
+    }
+
+    /// 缓存键必须用这个指纹（HUD 所有写入的唯一来源）
+    public var cacheFingerprint: TranslationFingerprint {
+        lock.lock()
+        defer { lock.unlock() }
+        return fingerprint
+    }
+
+    /// 已解析出的实际引擎；还没解析出来时为 nil
+    public var effectiveEngine: TranslationEngine? {
+        lock.lock()
+        defer { lock.unlock() }
+        return engine
+    }
 }
 
 public final class TranslationService: Sendable {
@@ -255,9 +304,9 @@ public final class TranslationService: Sendable {
 
     // MARK: - 核心逐段流水线流式翻译
 
-    /// 逐段流水线流式翻译：
-    /// 一段接一段顺序流式推进，文字像打字机一样一段一段出来
-    /// 既不影响前面已翻译段落的阅读，也大幅降低单段延迟，杜绝段落对齐错乱
+    /// - Parameters:
+    ///   - onEffectiveEngine: 每次「本次实际用哪个引擎」确定 / 变化时回调一次（含系统翻译失败后的回退）。
+    ///     缓存键必须由它决定，不能由 provider 决定，详见 `EffectiveEngineSlot`。
     public func translateEmailSegmentStreaming(
         message: EmailMessage,
         targetLang: TargetLanguage,
@@ -265,17 +314,14 @@ public final class TranslationService: Sendable {
         onParagraphChunk: @Sendable @escaping (Int, String) -> Void,
         onParagraphComplete: @Sendable @escaping (Int, String) -> Void,
         onProgressUpdate: @Sendable @escaping (Int, Int) -> Void,
-        onSummaryUpdate: @Sendable @escaping (String?, [String], [ReplySuggestion]) -> Void
+        onSummaryUpdate: @Sendable @escaping (String?, [String], [ReplySuggestion]) -> Void,
+        onEffectiveEngine: @Sendable @escaping (EffectiveTranslationEngine) -> Void = { _ in }
     ) async throws -> EmailMessage {
         // 1. 检查 LRU 内存缓存（0ms 秒开）
         //    键含 provider / 模型指纹：换模型后同一封邮件不会再命中上一模型的旧译文
-        let cacheKey = MailCacheService.makeCacheKey(
-            mailId: message.id,
-            content: message.rawContent,
-            targetLang: targetLang,
-            fingerprint: TranslationFingerprint(config: config)
-        )
-        if let cached = MailCacheService.shared.get(key: cacheKey) {
+        let providerFingerprint = TranslationFingerprint(config: config)
+        let providerCacheKey = Self.cacheKey(for: message, targetLang: targetLang, fingerprint: providerFingerprint)
+        if let cached = MailCacheService.shared.get(key: providerCacheKey) {
             return replayCached(
                 cached,
                 onParagraphComplete: onParagraphComplete,
@@ -287,6 +333,27 @@ public final class TranslationService: Sendable {
         // 2. 引擎分派：用户选的 provider 未必就是这次能用的引擎
         //    系统翻译拿不到会话 / 语言对不支持、选了大模型却没填 Key，都要先降级再说
         let engine = await resolvedEngine(for: config, message: message, targetLang: targetLang)
+
+        // 3. 先把「这次实际用哪个引擎」发布出去，再开工：
+        //    HUD 的缓存写入发生在流式回调里，指纹必须在那之前就位
+        let effective = EffectiveTranslationEngine(
+            engine: engine,
+            fingerprint: Self.fingerprint(for: engine, config: config)
+        )
+        onEffectiveEngine(effective)
+        let cacheKey = Self.cacheKey(for: message, targetLang: targetLang, fingerprint: effective.fingerprint)
+
+        // 4. 实际引擎与 provider 不一致时（系统翻译不可用 / 没配 Key），再按实际引擎那一格拦一次：
+        //    否则每次触发都要重跑一遍（演示模式甚至会重新打字机回放一遍）
+        if effective.fingerprint != providerFingerprint,
+           let cached = MailCacheService.shared.get(key: cacheKey) {
+            return replayCached(
+                cached,
+                onParagraphComplete: onParagraphComplete,
+                onProgressUpdate: onProgressUpdate,
+                onSummaryUpdate: onSummaryUpdate
+            )
+        }
 
         switch engine {
         case .appleSystem:
@@ -310,18 +377,24 @@ public final class TranslationService: Sendable {
                 }
 
                 // 系统翻译这条路失败（抛错 / 用户取消语言包下载）统一回退 LLM / 演示。
-                // 指纹同时换成「真正产出译文的引擎」：否则回退结果会占住系统翻译的缓存槽，
-                // 用户装好语言包后重看这封邮件只会命中回退那份译文，系统翻译永远不再被尝试。
+                // 两件事必须同时换，否则回退注定静默失效：
+                //   · 缓存指纹 —— 否则回退结果占住系统翻译的槽，装好语言包后也只能读到它；
+                //   · 请求配置 —— 系统翻译的 profile 里没有 HTTP 端点，不换就必然 URLError(.badURL)，
+                //     整封邮件会被当成「翻译完成」退化成原文并落缓存。
                 let fallbackEngine = Self.resolveEngine(
                     provider: config.provider,
                     apiKey: config.apiKey,
                     appleAvailable: false
                 )
-                let fallbackCacheKey = MailCacheService.makeCacheKey(
-                    mailId: message.id,
-                    content: message.rawContent,
-                    targetLang: targetLang,
+                let fallbackEffective = EffectiveTranslationEngine(
+                    engine: fallbackEngine,
                     fingerprint: Self.fingerprint(for: fallbackEngine, config: config)
+                )
+                onEffectiveEngine(fallbackEffective)
+                let fallbackCacheKey = Self.cacheKey(
+                    for: message,
+                    targetLang: targetLang,
+                    fingerprint: fallbackEffective.fingerprint
                 )
                 if let cached = MailCacheService.shared.get(key: fallbackCacheKey) {
                     return replayCached(
@@ -335,7 +408,7 @@ public final class TranslationService: Sendable {
                     engine: fallbackEngine,
                     message: message,
                     targetLang: targetLang,
-                    config: config,
+                    config: Self.requestConfig(for: fallbackEngine, from: config),
                     cacheKey: fallbackCacheKey,
                     onParagraphChunk: onParagraphChunk,
                     onParagraphComplete: onParagraphComplete,
@@ -349,7 +422,7 @@ public final class TranslationService: Sendable {
                 engine: engine,
                 message: message,
                 targetLang: targetLang,
-                config: config,
+                config: Self.requestConfig(for: engine, from: config),
                 cacheKey: cacheKey,
                 onParagraphChunk: onParagraphChunk,
                 onParagraphComplete: onParagraphComplete,
@@ -357,6 +430,22 @@ public final class TranslationService: Sendable {
                 onSummaryUpdate: onSummaryUpdate
             )
         }
+    }
+
+    /// 一次翻译的缓存键：邮件标识 + 正文 + 目标语言 + **实际产出译文的引擎**指纹
+    ///
+    /// 集中在一处拼键，是为了让「服务内部写缓存」与「HUD 在回调里写缓存」不会各拼一套。
+    static func cacheKey(
+        for message: EmailMessage,
+        targetLang: TargetLanguage,
+        fingerprint: TranslationFingerprint
+    ) -> String {
+        MailCacheService.makeCacheKey(
+            mailId: message.id,
+            content: message.rawContent,
+            targetLang: targetLang,
+            fingerprint: fingerprint
+        )
     }
 
     /// 兼容老接口
@@ -455,6 +544,61 @@ public final class TranslationService: Sendable {
             return TranslationFingerprint(config: config)
         }
     }
+    /// 某个引擎真正发请求时要用的配置
+    ///
+    /// 只有「系统翻译失败回退到大模型」这一条需要换：`.appleSystem` 的 `apiEndpoint` 按定义是空串
+    /// （本机完成，没有可填的 HTTP 端点），`LLMClient.chatCompletionsURL(from: "", provider: .appleSystem)`
+    /// 必然返回 nil，请求会以 `URLError(.badURL)` 失败，整封邮件静默退化成原文。
+    /// 换的只是**发请求**用的 provider / 端点 / 模型；缓存指纹仍按用户所选 provider 算
+    /// （见 `fingerprint(for:config:)` 的回退标记）——两者刻意分开。
+    public static func requestConfig(
+        for engine: TranslationEngine,
+        from config: TranslationConfig
+    ) -> TranslationConfig {
+        switch engine {
+        case .appleSystem, .agyCLI, .mock:
+            return config
+        case .llm:
+            guard config.provider == .appleSystem else { return config }
+            // 调用方没带档案时的兜底：DeepSeek 官方端点，至少能拼出一个合法 URL，
+            // 不会因为「没给档案」又退回到 `URLError(.badURL)` 那条老路。
+            let profile = config.llmFallback ?? LLMFallbackProfile(
+                provider: .deepseek,
+                endpoint: TranslationProvider.deepseek.defaultBaseURL,
+                model: TranslationProvider.deepseek.defaultModel
+            )
+            return TranslationConfig(
+                provider: profile.provider,
+                apiEndpoint: profile.endpoint,
+                apiKey: config.apiKey,
+                modelName: profile.model,
+                agyPath: config.agyPath,
+                llmFallback: config.llmFallback
+            )
+        }
+    }
+
+    /// 实际用的引擎与用户所选不一致时，给界面一句话说明
+    ///
+    /// 为什么要说：修掉「回退发不出请求」之后，回退路径才真的会产出译文 —— 用户选了离线翻译，
+    /// 有可能在不知情的情况下被计费。这句话把「本该离线」与「实际在用谁」直接摊开。
+    public static func engineNotice(
+        provider: TranslationProvider,
+        engine: TranslationEngine,
+        fallbackProvider: TranslationProvider?
+    ) -> String? {
+        switch (provider, engine) {
+        case (.appleSystem, .llm):
+            let name = fallbackProvider?.displayShortName ?? TranslationProvider.deepseek.displayShortName
+            return "系统翻译不可用，已回退到 \(name)"
+        case (.appleSystem, .mock):
+            return "系统翻译不可用，已回退到演示模式"
+        case (.deepseek, .mock), (.openai, .mock), (.custom, .mock):
+            return "未配置 API Key，已回退到演示模式"
+        default:
+            return nil
+        }
+    }
 
     /// 用 NaturalLanguage 猜原文语言，供系统翻译的可用性探测使用
     ///
@@ -480,12 +624,16 @@ public final class TranslationService: Sendable {
         #if canImport(Translation)
         if #available(macOS 15.0, *) {
             let expectedLocale = AppleTranslationService.locale(for: targetLang)
-            if let session = await AppleTranslationSessionStore.shared.current() {
-                // 已有会话就看它是不是本次请求要的那个；语言不一致说明宿主还没换过来，
-                // 让它退下去问框架（下面的 status 探测），而不是拿一个会译错语言的会话硬上
-                return Self.sessionMatchesTarget(session, targetLang)
+            // ① 已有会话且语言一致 → 直接可用，不必再问框架（省一次异步探测）
+            if let session = await AppleTranslationSessionStore.shared.current(),
+               Self.sessionMatchesTarget(session, targetLang) {
+                return true
             }
 
+            // ② 会话不存在 / 语言不一致（宿主刚换目标语言）→ 继续问框架。
+            //    这里绝不能 `return false`：语言一变会话必然不匹配，带旧逻辑就会立刻判不可用并
+            //    直接跳到 LLM，宿主视图新会话的 600ms 等待（`waitForSessionLeaseMatchingTarget`）
+            //    永远不会被走一遍 —— 「改完语言马上按 ⌥+T」就必然拿到一份降级译文。
             guard let source = detectedSourceLanguage(for: content) else { return false }
             let status = await LanguageAvailability().status(from: source, to: expectedLocale)
             return AppleTranslationService.isSupportedStatus(AppleTranslationAvailability.from(status))
@@ -645,6 +793,9 @@ public final class TranslationService: Sendable {
 
         // 展现层：译文已一次性批量就绪，这里只负责按顺序丝滑打字涌现
         for index in 0..<totalCount {
+            // 回放开始前先看取消：取消后继续回放会把正文一段段推给已经切走的界面，
+            // 并在末尾把“回退的原文”当成译文写进缓存（与系统翻译通道同一条不变量）
+            try Task.checkCancellation()
             onProgressUpdate(index + 1, totalCount)
             let transText = index < translatedTexts.count
                 ? translatedTexts[index]
@@ -697,22 +848,23 @@ public final class TranslationService: Sendable {
         session.targetLanguage.map { $0 == AppleTranslationService.locale(for: targetLang) } ?? true
     }
 
-    /// 取一个与本次目标语言一致的系统翻译会话；最多等 600ms
+    /// 取一个与本次目标语言一致的会话租约（含它所属的代）；最多等 600ms
     ///
+    /// 返回租约而不是裸 session：调用方必须能随时把「手上的这一代会话」拿回去校验（`ensureSessionUsable`）。
     /// 为什么要等：宿主视图刚换目标语言时，新会话要几十毫秒才由 `.translationTask` 交出来。
     /// 一拿不到就降级，用户“改完语言马上按 ⌥+T”就会拿到一份降级译文（没配 Key 时甚至是演示文案）。
     /// 但等待必须有上限：真拿不到会话的机器（旧系统 / 宿主视图没起来）不该让每次翻译都白等更久。
     @available(macOS 15.0, *)
-    static func waitForSessionMatchingTarget(
+    static func waitForSessionLeaseMatchingTarget(
         _ targetLang: TargetLanguage,
         maxAttempts: Int = 10,
         intervalNanos: UInt64 = 60_000_000
-    ) async -> TranslationSession? {
+    ) async -> AppleSessionLease? {
         let attempts = max(1, maxAttempts)
         for attempt in 0..<attempts {
-            if let session = await AppleTranslationSessionStore.shared.current(),
-               sessionMatchesTarget(session, targetLang) {
-                return session
+            if let lease = await AppleTranslationSessionStore.shared.currentLease(),
+               sessionMatchesTarget(lease.session, targetLang) {
+                return lease
             }
             // 最后一次不再睡：等不到就是等不到
             if attempt < attempts - 1 {
@@ -720,6 +872,23 @@ public final class TranslationService: Sendable {
             }
         }
         return nil
+    }
+
+    /// 每次真正使用会话**之前**都要过这道关
+    ///
+    /// 会话可能在两次使用之间被顶掉：用户改了目标语言（宿主视图重建）、或宿主视图被换掉。
+    /// 那时再 `session.translations(...)` 就是 Apple 的 `fatalError`：
+    /// "Attempted to use TranslationSession after the view it was attached to has disappeared"。
+    /// 所以“会话是哪一代”与“任务还在不在跑”两件事必须在调用前重新确认，而不是只在取会话时看一眼。
+    @available(macOS 15.0, *)
+    static func ensureSessionUsable(
+        _ lease: AppleSessionLease,
+        for targetLang: TargetLanguage
+    ) async throws {
+        guard sessionMatchesTarget(lease.session, targetLang),
+              await AppleTranslationSessionStore.shared.isValid(lease) else {
+            throw TranslationEngineError.appleSessionUnavailable
+        }
     }
 
     /// 系统翻译的流式管线：与大模型通道同构（整批取译文 → 按块打字机回放 → 落缓存）
@@ -737,12 +906,16 @@ public final class TranslationService: Sendable {
         onProgressUpdate: @Sendable @escaping (Int, Int) -> Void,
         onSummaryUpdate: @Sendable @escaping (String?, [String], [ReplySuggestion]) -> Void
     ) async throws -> EmailMessage {
-
         var updated = message
         let totalCount = message.paragraphs.count
 
+        // 取消检查放在第一次使用会话之前：用户切走邮件后，没有任何理由再去碰一个即将失效的会话。
+        // `Task.isCancelled` 与 `checkCancellation` 都用：前者盖住被取消后仍在 await 中返回的情形。
+        if Task.isCancelled { throw CancellationError() }
+        try Task.checkCancellation()
+
         // 会话只能从宿主视图借，且必须就是本次目标语言那个：拿不到就是「这一次用不了系统翻译」，抛错交给上层回退
-        guard let session = await Self.waitForSessionMatchingTarget(targetLang) else {
+        guard let lease = await Self.waitForSessionLeaseMatchingTarget(targetLang) else {
             throw TranslationEngineError.appleSessionUnavailable
         }
 
@@ -751,7 +924,11 @@ public final class TranslationService: Sendable {
         var translatedTexts: [String] = []
         translatedTexts.reserveCapacity(totalCount)
         for chunk in BatchTranslation.chunked(message.paragraphs.map(\.original)) {
-            let texts = try await AppleTranslationService().translate(chunk, target: targetLang, session: session)
+            // 每一批之前：先看任务还在不在跑，再确认会话还是不是刚才那一代。
+            // 两者少一个，就会在取消 / 重装会话的瞬间拿失效会话去翻（崩溃）或白翻一批。
+            try Task.checkCancellation()
+            try await Self.ensureSessionUsable(lease, for: targetLang)
+            let texts = try await AppleTranslationService().translate(chunk, target: targetLang, session: lease.session)
             translatedTexts.append(contentsOf: texts)
         }
 
@@ -763,6 +940,9 @@ public final class TranslationService: Sendable {
 
         // 展现层：与大模型通道一致，按块平滑打字涌现（单段最多 150 块 ≈ 1.5 秒）
         for index in 0..<totalCount {
+            // 回放期间同样要能被取消：取消后继续打字机回放，会把译文一段段吐给已经切走的界面，
+            // 并在末尾把「半截结果」写进缓存（Task 3 修过同一类问题）。
+            try Task.checkCancellation()
             onProgressUpdate(index + 1, totalCount)
             let transText = index < translatedTexts.count
                 ? translatedTexts[index]
@@ -770,6 +950,7 @@ public final class TranslationService: Sendable {
 
             let plan = TypewriterPlan.make(characterCount: transText.count)
             for chunk in plan.chunks(of: transText) {
+                try Task.checkCancellation()
                 try? await Task.sleep(nanoseconds: plan.delayNanos)
                 onParagraphChunk(index, chunk)
             }

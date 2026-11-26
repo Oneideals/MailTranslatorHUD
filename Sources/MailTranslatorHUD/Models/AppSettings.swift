@@ -59,6 +59,18 @@ public enum TranslationProvider: String, CaseIterable, Identifiable, Codable, Se
             return false
         }
     }
+
+    /// 界面文案里用的短名（如「系统翻译不可用，已回退到 DeepSeek」）
+    public var displayShortName: String {
+        switch self {
+        case .deepseek: return "DeepSeek"
+        case .openai: return "OpenAI"
+        case .custom: return "自定义接口"
+        case .agyCLI: return "AGy CLI"
+        case .appleSystem: return "系统翻译"
+        case .mock: return "演示模式"
+        }
+    }
 }
 
 public enum TargetLanguage: String, CaseIterable, Identifiable, Codable, Sendable {
@@ -93,25 +105,51 @@ public enum ViewDisplayMode: String, CaseIterable, Identifiable, Sendable {
     public var id: String { rawValue }
 }
 
+/// 系统翻译失败时回退用的大模型档案
+///
+/// 为什么单独记一份：`.appleSystem` 的端点按定义是空串（本机完成，没有可填的 HTTP 端点），
+/// 选中它时 `apiEndpoint` 会被重置成 ""。若回退时直接拿当前 `config` 去发请求，
+/// `LLMClient.chatCompletionsURL(from: "", provider: .appleSystem)` 必然返回 nil，
+/// 请求以 `URLError(.badURL)` 失败，整封邮件被当成「翻译完成」静默退化成原文并落缓存。
+/// 所以「用户在设置里填过的那套大模型」必须单独存下来，回退才有东西可发。
+public struct LLMFallbackProfile: Sendable, Equatable {
+    /// 大模型 provider（只会是需要 API Key 的那三种）
+    public let provider: TranslationProvider
+    /// HTTP 端点（可能是空串以外的任意合法 base URL）
+    public let endpoint: String
+    /// 模型名
+    public let model: String
+
+    public init(provider: TranslationProvider, endpoint: String, model: String) {
+        self.provider = provider
+        self.endpoint = endpoint
+        self.model = model
+    }
+}
+
 public struct TranslationConfig: Sendable {
     public let provider: TranslationProvider
     public let apiEndpoint: String
     public let apiKey: String
     public let modelName: String
     public let agyPath: String
+    /// 系统翻译失败时回退用的大模型档案；调用方没提供时由 `TranslationService.requestConfig(for:from:)` 兜底
+    public let llmFallback: LLMFallbackProfile?
 
     public init(
         provider: TranslationProvider,
         apiEndpoint: String,
         apiKey: String,
         modelName: String,
-        agyPath: String = ""
+        agyPath: String = "",
+        llmFallback: LLMFallbackProfile? = nil
     ) {
         self.provider = provider
         self.apiEndpoint = apiEndpoint
         self.apiKey = apiKey
         self.modelName = modelName
         self.agyPath = agyPath
+        self.llmFallback = llmFallback
     }
 }
 
@@ -128,6 +166,12 @@ public class AppSettings: ObservableObject {
     @AppStorage("autoSnapToMailWindow") public var autoSnapToMailWindow: Bool = true
     @AppStorage("keepWindowOnTop") public var keepWindowOnTop: Bool = true
     @AppStorage("autoLinkWithMailApp") public var autoLinkWithMailApp: Bool = true
+
+    /// 下面三项是「最后一套大模型配置」的存档：切到系统翻译会清空 apiEndpoint / modelName，
+    /// 而回退到 LLM 时必须还能拼出一个可用的请求 URL（见 `LLMFallbackProfile`）。
+    @AppStorage("llmFallbackProvider") public var llmFallbackProvider: TranslationProvider = .deepseek
+    @AppStorage("llmFallbackEndpoint") public var llmFallbackEndpoint: String = TranslationProvider.deepseek.defaultBaseURL
+    @AppStorage("llmFallbackModel") public var llmFallbackModel: String = TranslationProvider.deepseek.defaultModel
 
     public init() {}
 
@@ -164,13 +208,43 @@ public class AppSettings: ObservableObject {
             apiEndpoint: apiEndpoint,
             apiKey: apiKey,
             modelName: modelName,
-            agyPath: resolvedAGyPath()
+            agyPath: resolvedAGyPath(),
+            llmFallback: llmFallbackProfile()
         )
     }
 
-    public func resetToDefaults(for provider: TranslationProvider) {
-        self.provider = provider
-        self.apiEndpoint = provider.defaultBaseURL
-        self.modelName = provider.defaultModel
+    /// 系统翻译失败时真正要发请求的那套配置
+    ///
+    /// 当前 provider 就需要 HTTP 时，回退档案就是「现在这套」——用户刚改过的端点/模型立即生效；
+    /// 否则（系统翻译 / AGy / 演示）用上次离开 HTTP provider 时记下的那一套。
+    public func llmFallbackProfile() -> LLMFallbackProfile {
+        if provider.requiresAPIKey {
+            return LLMFallbackProfile(provider: provider, endpoint: apiEndpoint, model: modelName)
+        }
+
+        // 存档里只会写入 requiresAPIKey 的 provider；真读到别的值（旧偏好 / 手改 plist）也修回
+        // DeepSeek —— 否则回退请求拿着空端点会直接抛 URLError(.badURL)，又退回「整封原文」那条老路。
+        let storedProvider: TranslationProvider = llmFallbackProvider.requiresAPIKey ? llmFallbackProvider : .deepseek
+        let endpoint = llmFallbackEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        let model = llmFallbackModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        return LLMFallbackProfile(
+            provider: storedProvider,
+            endpoint: endpoint.isEmpty ? storedProvider.defaultBaseURL : endpoint,
+            model: model.isEmpty ? storedProvider.defaultModel : model
+        )
+    }
+
+    public func resetToDefaults(for newProvider: TranslationProvider) {
+        // 离开一个需要 HTTP 的 provider 之前，先把当时那套端点/模型记进回退档案。
+        // 系统翻译的端点按定义是空串（本机完成，没有可填的 HTTP 端点），一旦被重置，
+        // 回退到 LLM 就再也拼不出可用的请求 URL —— 整封邮件会静默退化成原文。
+        if self.provider.requiresAPIKey {
+            llmFallbackProvider = self.provider
+            llmFallbackEndpoint = apiEndpoint
+            llmFallbackModel = modelName
+        }
+        self.provider = newProvider
+        self.apiEndpoint = newProvider.defaultBaseURL
+        self.modelName = newProvider.defaultModel
     }
 }

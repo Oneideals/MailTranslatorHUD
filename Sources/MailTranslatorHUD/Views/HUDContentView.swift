@@ -8,6 +8,8 @@ public final class HUDViewModel: ObservableObject {
     @Published public var showingSettings: Bool = false
     @Published public var currentTranslatingIndex: Int = 0
     @Published public var totalParagraphsCount: Int = 0
+    /// 实际引擎与用户所选不一致时的一句话（如「系统翻译不可用，已回退到 DeepSeek」）
+    @Published public var effectiveEngineNotice: String? = nil
 
     private var currentTranslationTask: Task<Void, Never>? = nil
 
@@ -45,7 +47,12 @@ public final class HUDViewModel: ObservableObject {
                 return count > 0 ? "当前邮件为中文，无需翻译 (共 \(count) 段)" : "当前邮件为中文，无需翻译"
             }
             let count = email?.paragraphs.count ?? totalParagraphsCount
-            return count > 0 ? "全部 \(count) 段翻译就绪 (100%)" : "翻译就绪"
+            let base = count > 0 ? "全部 \(count) 段翻译就绪 (100%)" : "翻译就绪"
+            // 用户选了离线翻译却实际在用大模型时必须说一声：否则「已就绪」会盖住一次静默降级
+            if let notice = effectiveEngineNotice {
+                return "\(base) · \(notice)"
+            }
+            return base
         case .error(let msg):
             return "错误: \(msg)"
         }
@@ -55,6 +62,24 @@ public final class HUDViewModel: ObservableObject {
     private var activeSessionId: UUID = UUID()
     /// 当前前台所聚焦展示的邮件真实 ID
     private var activeMailId: String? = nil
+
+    /// 缓存键：一律按「实际产出译文的引擎」拼
+    ///
+    /// `effective` 由服务在分派 / 回退时发布；还没发布时它就是 provider 指纹（即前置拦截用的那一格）。
+    /// 集中在一处，是为了让缓存写入永远与「到底谁译的」对齐，而不是与「用户选了什么」对齐。
+    private func cacheKey(
+        forMail mailId: String,
+        content: String,
+        targetLang: TargetLanguage,
+        effective: EffectiveEngineSlot
+    ) -> String {
+        MailCacheService.makeCacheKey(
+            mailId: mailId,
+            content: content,
+            targetLang: targetLang,
+            fingerprint: effective.cacheFingerprint
+        )
+    }
 
     public func triggerTranslation(settings: AppSettings) {
         let sessionToken = UUID()
@@ -68,7 +93,10 @@ public final class HUDViewModel: ObservableObject {
         let config = settings.toConfig()
         let targetLang = settings.targetLanguage
         let fingerprint = TranslationFingerprint(config: config)
-
+        // HUD 的每一次缓存写入都读「实际产出译文的引擎」指纹：服务在分派 / 回退时发布，
+        // 落不到 provider 那一格（否则一次失败的系统翻译会把未翻译的原文锁进系统翻译的缓存槽）
+        let effective = EffectiveEngineSlot(providerFingerprint: fingerprint)
+        effectiveEngineNotice = nil
         currentTranslationTask = Task { [weak self] in
             guard let self = self else { return }
             do {
@@ -174,7 +202,9 @@ public final class HUDViewModel: ObservableObject {
                             }
 
                             // 核心收益：后台即使被切走也静默写回缓存，等用户切回瞬间秒开！
-                            let cacheKey = MailCacheService.makeCacheKey(mailId: rawData.id, content: rawData.content, targetLang: targetLang, fingerprint: fingerprint)
+                            // 键必须用实际引擎指纹：系统翻译失败时这一封一个字都没译，
+                            // 写进系统翻译那一格会让前端拦截永远命中这份未翻译文本。
+                            let cacheKey = self.cacheKey(forMail: rawData.id, content: rawData.content, targetLang: targetLang, effective: effective)
                             MailCacheService.shared.set(key: cacheKey, message: workingMail, targetLang: targetLang)
 
                             if self.activeSessionId == sessionToken && self.activeMailId == rawData.id {
@@ -207,17 +237,29 @@ public final class HUDViewModel: ObservableObject {
                             workingMail.replySuggestions = suggestions
                             workingMail.isSummaryLoading = false
 
-                            let cacheKey = MailCacheService.makeCacheKey(mailId: rawData.id, content: rawData.content, targetLang: targetLang, fingerprint: fingerprint)
+                            let cacheKey = self.cacheKey(forMail: rawData.id, content: rawData.content, targetLang: targetLang, effective: effective)
                             MailCacheService.shared.set(key: cacheKey, message: workingMail, targetLang: targetLang)
 
                             if self.activeSessionId == sessionToken && self.activeMailId == rawData.id {
                                 self.email = workingMail
                             }
                         }
+                    },
+                    onEffectiveEngine: { effectiveEngine in
+                        // 服务在分派 / 回退时发布「这次真正用了谁」：先写进槽，再刷新一句提示
+                        effective.publish(effectiveEngine)
+                        let notice = TranslationService.engineNotice(
+                            provider: config.provider,
+                            engine: effectiveEngine.engine,
+                            fallbackProvider: config.llmFallback?.provider
+                        )
+                        Task { @MainActor [weak self] in
+                            self?.effectiveEngineNotice = notice
+                        }
                     }
                 )
 
-                MailCacheService.shared.set(key: cacheKey, message: finalResult, targetLang: targetLang)
+                MailCacheService.shared.set(key: self.cacheKey(forMail: rawData.id, content: rawData.content, targetLang: targetLang, effective: effective), message: finalResult, targetLang: targetLang)
 
                 if self.activeSessionId == sessionToken && self.activeMailId == rawData.id {
                     self.email = finalResult
@@ -260,6 +302,9 @@ public final class HUDViewModel: ObservableObject {
         let targetLang = settings.targetLanguage
         let targetMailId = current.id
         let targetContent = current.rawContent
+        // 与首次翻译同一套：缓存写入按实际引擎指纹，不按 provider
+        let effective = EffectiveEngineSlot(providerFingerprint: fingerprint)
+        effectiveEngineNotice = nil
 
         // 🎯 核心交互：用户点击「重新翻译/刷新」，强制废弃旧缓存，重新触发大模型翻译并覆盖
         let cacheKey = MailCacheService.makeCacheKey(mailId: targetMailId, content: targetContent, targetLang: targetLang, fingerprint: fingerprint)
@@ -347,7 +392,7 @@ public final class HUDViewModel: ObservableObject {
                                 current.paragraphs[index].isLoading = false
                             }
 
-                            let cacheKey = MailCacheService.makeCacheKey(mailId: targetMailId, content: targetContent, targetLang: targetLang, fingerprint: fingerprint)
+                            let cacheKey = self.cacheKey(forMail: targetMailId, content: targetContent, targetLang: targetLang, effective: effective)
                             MailCacheService.shared.set(key: cacheKey, message: current, targetLang: targetLang)
 
                             if self.activeSessionId == sessionToken && self.activeMailId == targetMailId {
@@ -380,18 +425,32 @@ public final class HUDViewModel: ObservableObject {
                             current.replySuggestions = suggestions
                             current.isSummaryLoading = false
 
-                            let cacheKey = MailCacheService.makeCacheKey(mailId: targetMailId, content: targetContent, targetLang: targetLang, fingerprint: fingerprint)
+                            let cacheKey = self.cacheKey(forMail: targetMailId, content: targetContent, targetLang: targetLang, effective: effective)
                             MailCacheService.shared.set(key: cacheKey, message: current, targetLang: targetLang)
 
                             if self.activeSessionId == sessionToken && self.activeMailId == targetMailId {
                                 self.email = current
                             }
                         }
+                    },
+                    onEffectiveEngine: { effectiveEngine in
+                        effective.publish(effectiveEngine)
+                        let notice = TranslationService.engineNotice(
+                            provider: config.provider,
+                            engine: effectiveEngine.engine,
+                            fallbackProvider: config.llmFallback?.provider
+                        )
+                        Task { @MainActor [weak self] in
+                            self?.effectiveEngineNotice = notice
+                        }
                     }
                 )
 
-                let cacheKey = MailCacheService.makeCacheKey(mailId: targetMailId, content: targetContent, targetLang: targetLang, fingerprint: fingerprint)
-                MailCacheService.shared.set(key: cacheKey, message: finalResult, targetLang: targetLang)
+                MailCacheService.shared.set(
+                    key: self.cacheKey(forMail: targetMailId, content: targetContent, targetLang: targetLang, effective: effective),
+                    message: finalResult,
+                    targetLang: targetLang
+                )
 
                 if self.activeSessionId == sessionToken && self.activeMailId == targetMailId {
                     self.email = finalResult

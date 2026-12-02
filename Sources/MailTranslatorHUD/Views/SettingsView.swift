@@ -65,25 +65,22 @@ struct SettingsView: View {
                                     .textFieldStyle(.roundedBorder)
 
                                 Menu("常用模型") {
-                                    Button("gemini-3.8-flash-high (极速·推荐)") {
-                                        settings.modelName = "gemini-3.8-flash-high"
+                                    Button("gemini-4-hydrogen-high (默认·推荐)") {
+                                        settings.modelName = "gemini-4-hydrogen-high"
                                     }
-                                    Button("gemini-3.7-flash-high") {
-                                        settings.modelName = "gemini-3.7-flash-high"
+                                    Button("gemini-4-hydrogen-xhigh (深度推理)") {
+                                        settings.modelName = "gemini-4-hydrogen-xhigh"
                                     }
-                                    Button("gemini-3.1-pro-high (深度推理)") {
-                                        settings.modelName = "gemini-3.1-pro-high"
+                                    Button("gemini-4-hydrogen-medium") {
+                                        settings.modelName = "gemini-4-hydrogen-medium"
                                     }
-                                    Button("claude-sonnet-4-6") {
-                                        settings.modelName = "claude-sonnet-4-6"
-                                    }
-                                    Button("claude-opus-4-6-thinking") {
-                                        settings.modelName = "claude-opus-4-6-thinking"
+                                    Button("gemini-4-hydrogen-low (极速)") {
+                                        settings.modelName = "gemini-4-hydrogen-low"
                                     }
                                 }
                             }
 
-                            Text("💡 经由本机 Google Antigravity CLI 驱动，免配置 API Key，完全继承本地已登录会话。")
+                            Text("💡 经由本机 Google Antigravity ACP 常驻进程驱动，免配置 API Key，完全继承本地已登录会话。")
                                 .font(.system(size: 11))
                                 .foregroundColor(.secondary)
                         }
@@ -189,7 +186,7 @@ struct SettingsView: View {
                         if isTesting {
                             ProgressView().controlSize(.small)
                         } else {
-                            Text("测试 AGy CLI 连通性")
+                            Text("测试 AGy ACP 连通性")
                         }
                     }
                     .disabled(isTesting)

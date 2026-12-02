@@ -38,7 +38,7 @@ public enum TranslationProvider: String, CaseIterable, Identifiable, Codable, Se
         case .custom:
             return "gpt-3.5-turbo"
         case .agyCLI:
-            return "gemini-3.8-flash-high"
+            return "gemini-4-hydrogen-high"
         case .appleSystem:
             // 不是真正的模型名：它只是系统翻译在缓存指纹里的稳定标识
             return "system-on-device"
@@ -81,6 +81,33 @@ public enum TranslationProvider: String, CaseIterable, Identifiable, Codable, Se
             return defaultModel
         }
         return trimmed
+    }
+
+    /// ACP 目前可用的模型 ID（本机 agy v1.5.21 实测）
+    public static let availableAGyModels: [String] = [
+        "gemini-4-hydrogen-high",
+        "gemini-4-hydrogen-xhigh",
+        "gemini-4-hydrogen-medium",
+        "gemini-4-hydrogen-low"
+    ]
+
+    /// 把旧版模型 ID 映射到当前 ACP 可用的 ID（纯函数，便于测试）
+    ///
+    /// 老用户偏好里可能存着 agy v1.5 之前用的 flash / pro / Claude ID，这些 ID 在
+    /// `agy acp` 的 `session/set_model` 中已经不存在。发之前统一收敛，避免请求失败。
+    /// 已经是当前可用 ID 的原样返回；未知的非空 ID 保留交给 agy 自己判定（未来新增模型
+    /// 不必等 App 更新才能用），空白按默认模型处理。
+    public static func normalizedAGyModelID(_ raw: String?) -> String {
+        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !trimmed.isEmpty else { return TranslationProvider.agyCLI.defaultModel }
+        if availableAGyModels.contains(trimmed) { return trimmed }
+        switch trimmed {
+        case "gemini-3.8-flash-high", "gemini-3.7-flash-high", "gemini-3.1-pro-high",
+             "claude-sonnet-4-6", "claude-opus-4-6-thinking":
+            return TranslationProvider.agyCLI.defaultModel
+        default:
+            return trimmed
+        }
     }
 
     /// 界面文案里用的短名（如「系统翻译不可用，已回退到 DeepSeek」）

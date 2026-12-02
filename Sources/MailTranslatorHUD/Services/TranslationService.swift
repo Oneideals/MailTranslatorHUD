@@ -1554,134 +1554,26 @@ public final class TranslationService: Sendable {
         return trimmed
     }
 
+    /// 通过常驻的 `agy acp` 进程发一次提示并取回文本增量（不再每段起一个 `agy -p` 子进程）。
+    /// 函数签名保持不变；`customExecutable` 用来指定 agy 路径。
     public func executeAGyCommand(
         prompt: String,
         model: String?,
         customExecutable: String?
     ) async throws -> String {
-        let fileManager = FileManager.default
-        let executablePath: String
-
-        if let custom = customExecutable, !custom.trimmingCharacters(in: .whitespaces).isEmpty {
-            executablePath = (custom as NSString).expandingTildeInPath
-        } else if let detected = AppSettings.detectLocalAGyPath() {
-            executablePath = detected
-        } else {
-            executablePath = "agy"
-        }
-
-        if executablePath != "agy" && !fileManager.isExecutableFile(atPath: executablePath) {
+        let normalizedModel = model.map(TranslationProvider.normalizedAGyModelID)
+        let output = try await AGYACPClient.shared.prompt(
+            prompt,
+            model: normalizedModel,
+            customExecutable: customExecutable
+        )
+        guard !output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw NSError(
                 domain: "TranslationService",
-                code: -2,
-                userInfo: [NSLocalizedDescriptionKey: "在路径 '\(executablePath)' 未找到可执行的 agy CLI 工具，请检查安装或偏好设置中的路径。"]
+                code: -5,
+                userInfo: [NSLocalizedDescriptionKey: "AGy ACP 输出了空内容。"]
             )
         }
-
-        var arguments = [
-            "-p", prompt,
-            "--output-format", "json",
-            "--dangerously-skip-permissions",
-            "--disable-slash-commands"
-        ]
-
-        if let model = model, !model.trimmingCharacters(in: .whitespaces).isEmpty {
-            arguments.append(contentsOf: ["--model", model])
-        }
-
-        return try await withCheckedThrowingContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let process = Process()
-                let stdoutPipe = Pipe()
-                let stderrPipe = Pipe()
-
-                if executablePath.contains("/") {
-                    process.executableURL = URL(fileURLWithPath: executablePath)
-                } else {
-                    process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-                    arguments = [executablePath] + arguments
-                }
-
-                process.arguments = arguments
-                process.standardOutput = stdoutPipe
-                process.standardError = stderrPipe
-
-                var env = ProcessInfo.processInfo.environment
-                let home = env["HOME"] ?? ("~" as NSString).expandingTildeInPath
-                let searchPaths = [
-                    "\(home)/.local/bin",
-                    "/opt/homebrew/bin",
-                    "/usr/local/bin",
-                    "/usr/bin",
-                    "/bin",
-                    "/usr/sbin",
-                    "/sbin"
-                ]
-                let currentPath = env["PATH"] ?? ""
-                env["PATH"] = (searchPaths + [currentPath]).joined(separator: ":")
-                process.environment = env
-
-                do {
-                    try process.run()
-                } catch {
-                    continuation.resume(throwing: NSError(
-                        domain: "TranslationService",
-                        code: -3,
-                        userInfo: [NSLocalizedDescriptionKey: "启动 AGy CLI 失败: \(error.localizedDescription)"]
-                    ))
-                    return
-                }
-
-                let stdoutData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-                let stderrData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-                process.waitUntilExit()
-
-                let stdoutString = String(data: stdoutData, encoding: .utf8) ?? ""
-                let stderrString = String(data: stderrData, encoding: .utf8) ?? ""
-
-                if process.terminationStatus != 0 {
-                    let errMessage = stderrString.isEmpty ? stdoutString : stderrString
-                    continuation.resume(throwing: NSError(
-                        domain: "TranslationService",
-                        code: Int(process.terminationStatus),
-                        userInfo: [NSLocalizedDescriptionKey: "AGy CLI 执行异常 (退出码 \(process.terminationStatus)): \(errMessage)"]
-                    ))
-                    return
-                }
-
-                struct AGyJSONOutput: Decodable {
-                    let conversation_id: String?
-                    let status: String?
-                    let response: String?
-                    let error: String?
-                }
-
-                if let jsonData = stdoutString.data(using: .utf8),
-                   let agyResult = try? JSONDecoder().decode(AGyJSONOutput.self, from: jsonData) {
-                    if let err = agyResult.error, !err.isEmpty {
-                        continuation.resume(throwing: NSError(
-                            domain: "TranslationService",
-                            code: -4,
-                            userInfo: [NSLocalizedDescriptionKey: "AGy 报告错误: \(err)"]
-                        ))
-                        return
-                    }
-                    if let response = agyResult.response, !response.isEmpty {
-                        continuation.resume(returning: response)
-                        return
-                    }
-                }
-
-                if !stdoutString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    continuation.resume(returning: stdoutString)
-                } else {
-                    continuation.resume(throwing: NSError(
-                        domain: "TranslationService",
-                        code: -5,
-                        userInfo: [NSLocalizedDescriptionKey: "AGy CLI 输出了空内容。stderr: \(stderrString)"]
-                    ))
-                }
-            }
-        }
+        return output
     }
 }

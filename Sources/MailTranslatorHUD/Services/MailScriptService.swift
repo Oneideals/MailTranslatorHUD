@@ -244,10 +244,23 @@ public final class MailScriptService {
     }
 
     // MARK: - 内部 AppleScript 执行封装
+    private static let appleScriptLock = NSLock()
+
     private func runAppleScript(_ source: String) -> String? {
-        // 不用进程内 NSAppleScript：200ms 轮询与后台选中检测会并发调用它，
-        // AppleScript 运行时不是线程安全的（实测 EXC_BAD_ACCESS 崩在 AppleScriptUnlocker）。
-        // 统一起独立 osascript 进程，天然隔离，任何线程调用都安全。
+        // AppleScript 运行时不是线程安全的：200ms 轮询与后台选中检测并发调用会
+        // EXC_BAD_ACCESS 崩在 AppleScriptUnlocker。这里串行化快路径。
+        // 不能用独立 osascript 进程替代：TCC 授权是父 App 维度的，子进程会被挡住。
+        Self.appleScriptLock.lock()
+        let inProcessResult: String? = {
+            defer { Self.appleScriptLock.unlock() }
+            var errorDict: NSDictionary?
+            guard let appleScript = NSAppleScript(source: source) else { return nil }
+            let eventResult = appleScript.executeAndReturnError(&errorDict)
+            guard errorDict == nil, let stringValue = eventResult.stringValue else { return nil }
+            return stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        }()
+        if let inProcessResult { return inProcessResult }
+
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
         process.arguments = ["-e", source]

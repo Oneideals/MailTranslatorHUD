@@ -11,16 +11,20 @@ import Translation
 public enum AppleTranslationAvailability: Equatable, Sendable {
     /// 语言包已安装，可以直接翻译
     case ready
-    /// 系统支持该语言对，但语言包还没装：`.translationTask` 会在 UI 里弹下载并显示进度
+    /// 系统支持该语言对，但语言包还没装（`.supported`）
+    ///
+    /// 注意：本 App 是 `LSUIElement` / 隐藏宿主窗口，`.translationTask` 的下载同意 UI 弹不出来，
+    /// 因此「仅支持但未安装」绝不能走系统翻译（否则 `translations(from:)` 会永久等待一个无法批准
+    /// 的下载）。这里只如实描述状态，是否真的可用由 `isSupportedStatus` 统一裁决。
     case needsDownload
     /// 系统不支持该语言对，只能回退 LLM
     case unsupported
 
     /// 框架状态 → 本模块三态
     ///
-    /// `.supported` 特意映射到 `needsDownload` 而不是 `unsupported`：
-    /// `translations(from:)` 允许在语言包缺失时发起下载，把 `.supported` 判成不可用
-    /// 等于把系统翻译这条路径白扔掉，用户装了包也用不上。
+    /// 三态的语义是「语言包装没装」，不是「框架支不支持」：`.supported` 映射到 `needsDownload`
+    /// 是为了保留可诊断性（据此区分「装包就能用」与「装了也用不了」），但**能不能用**必须再由
+    /// `isSupportedStatus` 收敛为「只有 `.installed` 才算」——不能把「能弹下载」当成「能用」。
     public static func from(_ status: LanguageAvailability.Status) -> AppleTranslationAvailability {
         switch status {
         case .installed:
@@ -120,13 +124,14 @@ public struct AppleTranslationService: Sendable {
 
     /// 该可用性是否值得走系统翻译
     ///
-    /// `needsDownload` 也算支持：语言包缺失时框架会在 UI 里请求下载并显示进度，
-    /// 判成不支持就等于把用户能装的包也一并放弃。
+    /// 本 App 是 `LSUIElement` + 隐藏宿主窗口，`.translationTask` 的语言包下载同意 UI 弹不出来。
+    /// 所以「系统支持但没装包」(`.needsDownload`) 必须判不可用并立即回退，否则
+    /// `translations(from:)` 会永久等待一个用户无法批准的下载，HUD 永远停在骨架屏。
     public static func isSupportedStatus(_ availability: AppleTranslationAvailability) -> Bool {
         switch availability {
-        case .ready, .needsDownload:
+        case .ready:
             return true
-        case .unsupported:
+        case .needsDownload, .unsupported:
             return false
         }
     }

@@ -744,7 +744,8 @@ public final class TranslationService: Sendable {
     /// 两步判断，顺序有讲究：
     /// 1. 会话宿主里已经有目标语言一致的会话 —— 那就是能直接用，不必再问框架（省一次异步探测）；
     /// 2. 还没有会话（宿主视图刚装载 / 刚切目标语言）—— 问 `LanguageAvailability` 这对语言支不支持。
-    ///    语言包缺失仍算「支持」：`.translationTask` 会在系统 UI 里请求下载并显示进度。
+    ///    语言包缺失（`.supported`）必须判不可用：本 App 的隐藏宿主弹不出下载同意 UI，
+    ///    `translations(from:)` 会永久挂住。
     static func appleSystemAvailable(for targetLang: TargetLanguage, content: String) async -> Bool {
         #if canImport(Translation)
         if #available(macOS 15.0, *) {

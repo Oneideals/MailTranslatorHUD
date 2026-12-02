@@ -10,7 +10,7 @@ import MailTranslatorHUD
 /// 现有代码里这些点一旦出错都是静默故障：
 /// - 目标语言映射错（例如把 `zh-Hans` 写成 `zh`）→ 用户选了简体中文却拿到繁体或英文；
 /// - 批响应不按标识归位 → 双语对照整篇串段，而界面上显示「翻译完成」；
-/// - `needsDownload` 被当成「不可用」→ 明明能在 UI 里弹下载的语言包，直接被踢回 LLM。
+/// - `needsDownload` 必须当成「不可用」→ 隐藏宿主弹不出下载同意 UI，走系统翻译会永久挂住。
 ///
 /// 这里不访问真实网络、不需要 `TranslationSession` 实例：
 /// `TranslationSession.Response` 有公开构造器，可以直接造出乱序 / 缺标识的响应来跑归位逻辑。
@@ -179,17 +179,17 @@ final class AppleTranslationServiceTests: XCTestCase {
         )
     }
 
-    // MARK: - 6. 可用性判定：needsDownload 仍然算「支持」
+    // MARK: - 6. 可用性判定：needsDownload 必须判不可用（隐藏宿主无法弹下载同意 UI）
 
     func testIsSupportedStatus() {
         XCTAssertTrue(
             AppleTranslationService.isSupportedStatus(.ready),
             "语言包已安装必须算支持"
         )
-        XCTAssertTrue(
+        XCTAssertFalse(
             AppleTranslationService.isSupportedStatus(.needsDownload),
-            "语言包未安装但系统支持时仍算支持：`.translationTask` 会在 UI 里弹下载，"
-                + "判成不支持就等于把这条路径白扔掉、直接回退 LLM"
+            "语言包未安装时必须判不可用：LSUIElement 的隐藏宿主弹不出下载同意 UI，"
+                + "走系统翻译会永久卡住而不是回退"
         )
         XCTAssertFalse(
             AppleTranslationService.isSupportedStatus(.unsupported),

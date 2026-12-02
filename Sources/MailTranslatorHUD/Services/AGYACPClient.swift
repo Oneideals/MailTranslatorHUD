@@ -9,6 +9,12 @@ import Foundation
 public final class AGYACPClient: @unchecked Sendable {
     public static let shared = AGYACPClient()
 
+    /// 1 / 2 固定给 initialize 与 session/new，业务请求从 3 起。
+    public static let firstBusinessRequestID = 3
+
+    /// 握手阶段保留的 id；业务响应绝不能落进这两个分支。
+    public static func isBootstrapRequestID(_ id: Int) -> Bool { id < firstBusinessRequestID }
+
     // MARK: - 协议错误
 
     public enum ProtocolError: Error, LocalizedError, Equatable {
@@ -160,7 +166,7 @@ public final class AGYACPClient: @unchecked Sendable {
     private var stdin: FileHandle?
     private var stdout: FileHandle?
     private var stderr: FileHandle?
-    private var nextID = 1
+    private var nextID = AGYACPClient.firstBusinessRequestID
     private var phase: Phase = .idle
     private var sessionID: String?
     private var launchFailure: Error?
@@ -468,7 +474,7 @@ public final class AGYACPClient: @unchecked Sendable {
 
     private func handleFailure(_ error: Error, requestID id: Int, generation gen: Int) {
         lock.lock()
-        let isBootstrap = id == 1 || id == 2
+        let isBootstrap = Self.isBootstrapRequestID(id)
         if isBootstrap {
             phase = .idle
             launchFailure = error

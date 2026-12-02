@@ -8,6 +8,14 @@ import MailTranslatorHUD
 /// 请求行格式、initialize capabilities、响应路由、文本增量累积、错误响应解析、旧 ID 映射。
 final class AGYACPClientTests: XCTestCase {
 
+    func testBootstrapIDsNeverCollideWithBusinessRequests() {
+        XCTAssertTrue(AGYACPClient.isBootstrapRequestID(1))
+        XCTAssertTrue(AGYACPClient.isBootstrapRequestID(2))
+        XCTAssertEqual(AGYACPClient.firstBusinessRequestID, 3)
+        XCTAssertFalse(AGYACPClient.isBootstrapRequestID(AGYACPClient.firstBusinessRequestID),
+                       "第一个业务请求不得落进 initialize/session-new 的响应分支")
+    }
+
     // MARK: - 1. NDJSON 请求构造
 
     func testRequestLineIsSingleJSONLineWithLF() throws {

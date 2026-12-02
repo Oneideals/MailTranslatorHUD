@@ -9,6 +9,11 @@ import Foundation
 public final class AGYACPClient: @unchecked Sendable {
     public static let shared = AGYACPClient()
 
+    /// 连接已就绪且没有在途任务时，后续 prompt 必须复用同一进程 / session。
+    public static func shouldReuseExistingProcess(hasActiveJob: Bool, queueIsEmpty: Bool, isReady: Bool, hasSession: Bool) -> Bool {
+        !hasActiveJob && queueIsEmpty && isReady && hasSession
+    }
+
     /// 1 / 2 固定给 initialize 与 session/new，业务请求从 3 起。
     public static let firstBusinessRequestID = 3
 
@@ -248,7 +253,20 @@ public final class AGYACPClient: @unchecked Sendable {
             executable: executable,
             continuation: continuation
         )
-        if active == nil && queue.isEmpty {
+        let canReuse = Self.shouldReuseExistingProcess(
+            hasActiveJob: active != nil,
+            queueIsEmpty: queue.isEmpty,
+            isReady: phase == .ready,
+            hasSession: sessionID != nil
+        )
+        let shouldStart = active == nil && queue.isEmpty && !canReuse
+        if canReuse {
+            active = job
+            let sid = sessionID!
+            let gen = generation
+            lock.unlock()
+            sendPrompt(job, session: sid, generation: gen)
+        } else if shouldStart {
             active = job
             lock.unlock()
             startProcess(for: job)

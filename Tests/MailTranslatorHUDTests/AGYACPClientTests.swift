@@ -16,6 +16,17 @@ final class AGYACPClientTests: XCTestCase {
                        "第一个业务请求不得落进 initialize/session-new 的响应分支")
     }
 
+    func testReadyConnectionReusesProcessInsteadOfSpawningAnother() {
+        XCTAssertTrue(AGYACPClient.shouldReuseExistingProcess(
+            hasActiveJob: false, queueIsEmpty: true, isReady: true, hasSession: true))
+        XCTAssertFalse(AGYACPClient.shouldReuseExistingProcess(
+            hasActiveJob: true, queueIsEmpty: true, isReady: true, hasSession: true),
+                       "有在途任务时必须排队，不能并发打进同一 session")
+        XCTAssertFalse(AGYACPClient.shouldReuseExistingProcess(
+            hasActiveJob: false, queueIsEmpty: true, isReady: false, hasSession: false),
+                       "握手未完成时不能假定 session 存在")
+    }
+
     // MARK: - 1. NDJSON 请求构造
 
     func testRequestLineIsSingleJSONLineWithLF() throws {

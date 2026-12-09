@@ -1,7 +1,11 @@
 # 🚀 Project Progress & Agent Handover — MailTranslatorHUD
 
-> **Last Updated:** 2026-09-18T13:44:07Z (read-only projection)
-> **Git State:** `clean` | **Branch:** `main` | **Events Count:** 67
+> **Last Updated:** 2026-12-07T05:02:50Z (read-only projection)
+> **Git State:** `dirty` | **Branch:** `main` | **Events Count:** 69
+>
+> ⚠️ **本文件每次 baton 事件都会整文件重生，手工编辑必被覆盖。**
+> 里程碑请用 `baton remember --category progress --key <k> --text <事实>`（进 events.jsonl，可 recall），
+> 或写项目自己的 `docs/milestones.md` —— 不要写这里。
 
 ---
 
@@ -21,13 +25,22 @@ _No open issues._
 
 _No active leases._
 
+## 🤝 Pending Handoffs (待接力任务)
+
+- `[RESCUE]` `560dfb8a` (alma -> claude, ws=`default`): 离线救援接续 (alma session mwxdsqdhqjzf)
+  - Brief: `.agent-baton/handoffs/560dfb8a/HANDOFF.md` | Claim: `baton resume --tool <your-tool> --handoff-id 560dfb8a`
+- `[RESCUE]` `8f135ecb` (alma -> claude, ws=`default`): 离线救援接续 (alma session mwxdsqdhqjzf)
+  - Brief: `.agent-baton/handoffs/8f135ecb/HANDOFF.md` | Claim: `baton resume --tool <your-tool> --handoff-id 8f135ecb`
+
 ## 📝 Working Tree Changes
 
-_Working tree is clean._
+- `.M` `.gitignore`
+- `??` `docs/`
 
 ## 💡 Handoff Instructions for Next Agent
 
-1. Before making changes, register your task: `baton start --project . --tool <tool-name> --summary "<task-description>"`
+1. Before making changes, register your task: `baton start --tool <tool-name> --summary "<task-description>"` (project path defaults to current directory)
 2. Review the `[TODO]` items above and implement the required features/fixes.
-3. Upon completion, close the lease and sync to GitHub: `baton finish --project . --tool <tool-name> --session <id> --summary "<what-was-done>" --push`
+3. Each work turn: `baton checkpoint` for a zero-pollution `ref` snapshot (Stop/Compact hooks auto-save too), then release the lease with `baton finish`.
+4. Shape atomic commits locally with `baton commit` / `baton amend`; release to remote ONLY after explicit user validation: `USER_APPROVED=1 baton sync-git --tool <tool-name> --summary "<...> [DONE]"`
 

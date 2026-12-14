@@ -7,6 +7,8 @@ public final class MailCacheService: @unchecked Sendable {
     public static let shared = MailCacheService()
 
     private let lock = NSLock()
+    /// 正文和后续摘要按提交顺序持久化，避免旧正文覆盖已生成的摘要。
+    private static let diskQueue = DispatchQueue(label: "MailTranslatorHUD.translation-cache", qos: .utility)
     private let maxMemoryCapacity: Int
     private var memoryCache: [String: CacheEntry] = [:]
     private var lruOrder: [String] = []
@@ -63,7 +65,8 @@ public final class MailCacheService: @unchecked Sendable {
             targetLang.rawValue,
             fingerprint.providerRaw,
             fingerprint.model,
-            fingerprint.promptVersion
+            fingerprint.promptVersion,
+            fingerprint.endpoint
         ].joined(separator: cacheKeyFieldSeparator)
 
         if let data = raw.data(using: .utf8) {
@@ -77,14 +80,15 @@ public final class MailCacheService: @unchecked Sendable {
             targetLang.rawValue,
             fingerprint.providerRaw,
             fingerprint.model,
-            fingerprint.promptVersion
+            fingerprint.promptVersion,
+            fingerprint.endpoint
         ].joined(separator: "_")
     }
 
     /// 尝试读取已翻译的邮件对象（先查 L1 内存，未命中查 L2 磁盘）
     public func get(key: String) -> EmailMessage? {
         lock.lock()
-        if let entry = memoryCache[key] {
+        if let entry = memoryCache[key], entry.message.isTranslationComplete {
             // 命中 L1 内存：更新 LRU 顺序
             if let idx = lruOrder.firstIndex(of: key) {
                 lruOrder.remove(at: idx)
@@ -104,6 +108,7 @@ public final class MailCacheService: @unchecked Sendable {
         do {
             let data = try Data(contentsOf: fileURL)
             let record = try JSONDecoder().decode(DiskCacheRecord.self, from: data)
+            guard record.message.isTranslationComplete else { return nil }
 
             // 回填到 L1 内存
             setMemoryOnly(key: key, message: record.message, targetLang: TargetLanguage(rawValue: record.targetLanguage) ?? .zhHans)
@@ -115,6 +120,7 @@ public final class MailCacheService: @unchecked Sendable {
 
     /// 保存已翻译邮件对象（双写：更新 L1 内存 + 异步原子写回 L2 磁盘）
     public func set(key: String, message: EmailMessage, targetLang: TargetLanguage) {
+        guard message.isTranslationComplete else { return }
         setMemoryOnly(key: key, message: message, targetLang: targetLang)
 
         // 异步持久化到磁盘，不阻塞主线程与 UI
@@ -124,7 +130,7 @@ public final class MailCacheService: @unchecked Sendable {
             cachedAt: Date(),
             message: message
         )
-        DispatchQueue.global(qos: .utility).async {
+        Self.diskQueue.async {
             let fileURL = Self.cacheDirectory.appendingPathComponent("\(key).json")
             if let data = try? JSONEncoder().encode(record) {
                 try? data.write(to: fileURL, options: .atomic)
@@ -159,8 +165,10 @@ public final class MailCacheService: @unchecked Sendable {
         }
         lock.unlock()
 
-        let fileURL = Self.cacheDirectory.appendingPathComponent("\(key).json")
-        try? FileManager.default.removeItem(at: fileURL)
+        Self.diskQueue.sync {
+            let fileURL = Self.cacheDirectory.appendingPathComponent("\(key).json")
+            try? FileManager.default.removeItem(at: fileURL)
+        }
     }
 
     /// 清空所有缓存（清空内存 + 清除磁盘 Translations 目录下全部文件）
@@ -170,12 +178,15 @@ public final class MailCacheService: @unchecked Sendable {
         lruOrder.removeAll()
         lock.unlock()
 
-        let dir = Self.cacheDirectory
-        if let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
-            for file in files where file.pathExtension == "json" {
-                try? FileManager.default.removeItem(at: file)
+        Self.diskQueue.sync {
+            let dir = Self.cacheDirectory
+            if let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+                for file in files where file.pathExtension == "json" {
+                    try? FileManager.default.removeItem(at: file)
+                }
             }
         }
+        ParagraphTranslationCache.shared.clear()
     }
 
     /// 统计磁盘缓存用量与文件数量
@@ -198,10 +209,9 @@ public final class MailCacheService: @unchecked Sendable {
     /// 格式化后的磁盘缓存占用文案（如：已缓存 18 封邮件 · 350 KB）
     public func formattedDiskUsage() -> String {
         let (count, bytes) = calculateDiskUsage()
-        if count == 0 {
-            return "暂无缓存"
-        }
-        let formattedSize = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
-        return "已缓存 \(count) 封邮件 · \(formattedSize)"
+        let paragraphs = ParagraphTranslationCache.shared.diskUsage()
+        if count == 0 && paragraphs.count == 0 { return "暂无缓存" }
+        let formattedSize = ByteCountFormatter.string(fromByteCount: bytes + paragraphs.totalBytes, countStyle: .file)
+        return "已缓存 \(count) 封邮件 / \(paragraphs.count) 段译文 · \(formattedSize)"
     }
 }

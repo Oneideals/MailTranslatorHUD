@@ -147,6 +147,13 @@ public enum TargetLanguage: String, CaseIterable, Identifiable, Codable, Sendabl
     }
 }
 
+public enum HUDLinkageMode: String, CaseIterable, Identifiable, Codable, Sendable {
+    case reading
+    case pinned
+    public var id: String { rawValue }
+    public var displayName: String { self == .reading ? "阅读伴随" : "固定显示" }
+}
+
 public enum ViewDisplayMode: String, CaseIterable, Identifiable, Sendable {
     case bilingual = "双语对照"
     case translatedOnly = "仅看译文"
@@ -177,12 +184,24 @@ public struct LLMFallbackProfile: Sendable, Equatable {
     }
 }
 
+public enum TranslationStreamingMode: String, CaseIterable, Identifiable, Sendable {
+    case automatic = "自动检测"
+    case disabled = "关闭流式"
+    case required = "强制流式"
+    public var id: String { rawValue }
+}
+
 public struct TranslationConfig: Sendable {
     public let provider: TranslationProvider
     public let apiEndpoint: String
     public let apiKey: String
     public let modelName: String
     public let agyPath: String
+    /// HTTP 翻译受控并发，脏偏好收敛至 1...4。
+    public let maxConcurrentRequests: Int
+    public let streamingMode: TranslationStreamingMode
+    public let prioritizeFirstScreen: Bool
+    public let useParagraphCache: Bool
     /// 系统翻译失败时回退用的大模型档案；调用方没提供时由 `TranslationService.requestConfig(for:from:)` 兜底
     public let llmFallback: LLMFallbackProfile?
 
@@ -192,7 +211,11 @@ public struct TranslationConfig: Sendable {
         apiKey: String,
         modelName: String,
         agyPath: String = "",
-        llmFallback: LLMFallbackProfile? = nil
+        llmFallback: LLMFallbackProfile? = nil,
+        maxConcurrentRequests: Int = 2,
+        streamingMode: TranslationStreamingMode = .automatic,
+        prioritizeFirstScreen: Bool = true,
+        useParagraphCache: Bool = true
     ) {
         self.provider = provider
         self.apiEndpoint = apiEndpoint
@@ -200,6 +223,10 @@ public struct TranslationConfig: Sendable {
         self.modelName = modelName
         self.agyPath = agyPath
         self.llmFallback = llmFallback
+        self.maxConcurrentRequests = min(4, max(1, maxConcurrentRequests))
+        self.streamingMode = streamingMode
+        self.prioritizeFirstScreen = prioritizeFirstScreen
+        self.useParagraphCache = useParagraphCache
     }
 }
 
@@ -212,10 +239,18 @@ public class AppSettings: ObservableObject {
     @AppStorage("apiKey") public var apiKey: String = ""
     @AppStorage("modelName") public var modelName: String = "deepseek-chat"
     @AppStorage("agyPath") public var agyPath: String = ""
+    @AppStorage("maxConcurrentTranslationRequests") public var maxConcurrentRequests: Int = 2
+    @AppStorage("translationStreamingMode") public var streamingMode: TranslationStreamingMode = .automatic
+    @AppStorage("prioritizeFirstScreen") public var prioritizeFirstScreen: Bool = true
+    @AppStorage("useParagraphCache") public var useParagraphCache: Bool = true
+    @AppStorage("prefetchNearbyMail") public var prefetchNearbyMail: Bool = false
+    @AppStorage("prefetchDailyLimit") public var prefetchDailyLimit: Int = 10
     @AppStorage(AppSettings.targetLanguageDefaultsKey) public var targetLanguage: TargetLanguage = .zhHans
     @AppStorage("autoSnapToMailWindow") public var autoSnapToMailWindow: Bool = true
     @AppStorage("keepWindowOnTop") public var keepWindowOnTop: Bool = true
     @AppStorage("autoLinkWithMailApp") public var autoLinkWithMailApp: Bool = true
+    @AppStorage("hudLinkageMode") public var hudLinkageMode: HUDLinkageMode = .reading
+    @AppStorage("followSelectedMail") public var followSelectedMail: Bool = true
 
     /// 下面三项是「最后一套大模型配置」的存档：切到系统翻译会清空 apiEndpoint / modelName，
     /// 而回退到 LLM 时必须还能拼出一个可用的请求 URL（见 `LLMFallbackProfile`）。
@@ -277,7 +312,11 @@ public class AppSettings: ObservableObject {
             apiKey: apiKey,
             modelName: modelName,
             agyPath: resolvedAGyPath(),
-            llmFallback: llmFallbackProfile()
+            llmFallback: llmFallbackProfile(),
+            maxConcurrentRequests: maxConcurrentRequests,
+            streamingMode: streamingMode,
+            prioritizeFirstScreen: prioritizeFirstScreen,
+            useParagraphCache: useParagraphCache
         )
     }
 

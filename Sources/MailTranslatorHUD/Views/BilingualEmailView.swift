@@ -10,10 +10,10 @@ struct BilingualEmailView: View {
     var body: some View {
         VStack(spacing: 0) {
             // 工具条：快捷复制整篇正文/译文
-            let isAllUntranslatedOrSame = !paragraphs.isEmpty && paragraphs.allSatisfy { ($0.translated == nil || $0.translated == $0.original) && !$0.isLoading }
+            let isAllUntranslatedOrSame = !paragraphs.isEmpty && paragraphs.allSatisfy { ($0.translated == nil || $0.translated == $0.original) && !$0.isLoading && $0.translationError == nil }
 
             HStack {
-                Text(isAllUntranslatedOrSame ? "中文正文 (\(paragraphs.count) 段 · 免翻译)" : (isBilingual ? "逐段双语对照 (\(paragraphs.count) 段)" : "译文正文"))
+                Text(isAllUntranslatedOrSame ? "正文 (\(paragraphs.count) 段 · 无需重译)" : (isBilingual ? "逐段双语对照 (\(paragraphs.count) 段)" : "译文正文"))
                     .font(.system(size: 11, weight: .medium))
                     .foregroundColor(.secondary)
 
@@ -52,7 +52,7 @@ struct BilingualEmailView: View {
                                 }
                             }
                         )
-                        .id("\(para.id.uuidString)_\(para.translated?.count ?? 0)_\(para.isLoading ? 1 : 0)")
+                        .id(para.id)
                     }
                 }
                 .padding(14)
@@ -89,6 +89,11 @@ private struct ParagraphCardView: View {
         let isUntranslatedOrSame = (paragraph.translated == nil || paragraph.translated == paragraph.original) && !paragraph.isLoading
 
         VStack(alignment: .leading, spacing: 8) {
+            if let error = paragraph.translationError {
+                Label(error, systemImage: "exclamationmark.triangle")
+                    .font(.system(size: 11))
+                    .foregroundColor(.orange)
+            }
             // 原文 (仅在双语模式且确实存在不同译文时显示，中文免翻译时自动收拢为单栏正文)
             if isBilingual && !isUntranslatedOrSame {
                 VStack(alignment: .leading, spacing: 5) {

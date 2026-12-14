@@ -49,7 +49,8 @@ public enum BatchTranslationError: Error, Equatable {
 ///
 /// 原实现按段落并发发 N 个请求：14 段邮件就是 14 个并发请求，既容易撞 provider 限流，
 /// 又让每段的失败互相独立（部分段静默退回原文，双语对照看起来像翻译错乱）。
-/// 这里按 `maxParagraphsPerBatch` 分批，靠 `index` 校验批内一一对应，任一批不可用即整体抛错。
+/// 这里按 `maxParagraphsPerBatch` 分批、默认两路受控并发，靠 `index` 校验批内一一对应，
+/// 完成一批即通知界面，任一批不可用即取消剩余任务并整体抛错。
 public enum BatchTranslation {
     /// 每批最多 6 段（Global Constraints：每批最多 6 段）
     public static let maxParagraphsPerBatch = 6
@@ -160,35 +161,71 @@ public enum BatchTranslation {
 
     /// 分批翻译整封邮件的段落，返回与入参一一对应的译文数组
     ///
-    /// 每批一次 `chat`（JSON 模式 + 60 秒超时），任一批失败即抛出——是否降级回原文由调用方决定。
+    /// 默认两路并发，每批完成立即通知；最终结果仍按原邮件顺序排列。
+    /// 回调在父任务中依次等待，避免 UI 更新晚于函数返回。任一批失败取消剩余请求，
+    /// 保留既有整封降级契约；取消不是翻译失败，必须直接上抛。
     public static func translate(
         paragraphs: [String],
         targetLang: TargetLanguage,
-        client: LLMClient
+        client: LLMClient,
+        maxConcurrentRequests: Int = 2,
+        onBatchComplete: @Sendable (Int, [String]) async -> Void = { _, _ in }
     ) async throws -> [String] {
+        try Task.checkCancellation()
         guard !paragraphs.isEmpty else { return [] }
+        let batches = chunked(paragraphs)
+        let concurrency = min(4, max(1, maxConcurrentRequests))
 
-        var translated: [String] = []
-        translated.reserveCapacity(paragraphs.count)
+        return try await withThrowingTaskGroup(of: (Int, [String]).self) { group in
+            var nextBatch = 0
+            var translated = Array(repeating: "", count: paragraphs.count)
 
-        for chunk in chunked(paragraphs) {
-            let raw = try await client.chat(
-                messages: [ChatMessage(role: "user", content: prompt(targetLang: targetLang, paragraphs: chunk))],
-                responseFormatJSON: true,
-                timeout: requestTimeout
-            )
-
-            let response: BatchTranslationResponse
-            do {
-                response = try JSONDecoder().decode(BatchTranslationResponse.self, from: jsonObjectData(from: raw))
-            } catch {
-                throw BatchTranslationError.invalidResponseJSON(String(raw.prefix(200)))
+            func submit(_ index: Int) {
+                let chunk = batches[index]
+                group.addTask {
+                    try Task.checkCancellation()
+                    let raw = try await client.chat(
+                        messages: [ChatMessage(role: "user", content: prompt(targetLang: targetLang, paragraphs: chunk))],
+                        responseFormatJSON: true,
+                        timeout: requestTimeout,
+                        maxConcurrentRequests: concurrency
+                    )
+                    try Task.checkCancellation()
+                    let response: BatchTranslationResponse
+                    do {
+                        response = try JSONDecoder().decode(BatchTranslationResponse.self, from: jsonObjectData(from: raw))
+                    } catch {
+                        throw BatchTranslationError.invalidResponseJSON(String(raw.prefix(200)))
+                    }
+                    return (index * maxParagraphsPerBatch, try alignedTexts(response, expectedCount: chunk.count))
+                }
             }
 
-            translated.append(contentsOf: try alignedTexts(response, expectedCount: chunk.count))
-        }
+            for _ in 0..<min(concurrency, batches.count) {
+                submit(nextBatch)
+                nextBatch += 1
+            }
 
-        return translated
+            do {
+                while let (startIndex, texts) = try await group.next() {
+                    try Task.checkCancellation()
+                    translated.replaceSubrange(startIndex..<(startIndex + texts.count), with: texts)
+                    // 先补上空闲请求槽，再等待界面处理，不让渲染降低网络吞吐。
+                    if nextBatch < batches.count {
+                        submit(nextBatch)
+                        nextBatch += 1
+                    }
+                    await onBatchComplete(startIndex, texts)
+                    try Task.checkCancellation()
+                }
+                try Task.checkCancellation()
+                return translated
+            } catch {
+                group.cancelAll()
+                if Task.isCancelled || error is CancellationError { throw CancellationError() }
+                throw error
+            }
+        }
     }
 
     /// 从模型输出里截出最外层 JSON 对象

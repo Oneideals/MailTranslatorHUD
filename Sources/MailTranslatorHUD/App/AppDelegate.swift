@@ -80,7 +80,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func triggerTranslate() {
-        HUDWindowManager.shared.show(snapToMail: true)
+        HUDWindowManager.shared.show(snapToMail: AppSettings.shared.autoSnapToMailWindow)
     }
 
     @objc private func toggleHUD() {
@@ -100,7 +100,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         globalEventMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { event in
             if event.modifierFlags.contains(.option) && event.charactersIgnoringModifiers?.lowercased() == "t" {
                 Task { @MainActor in
-                    HUDWindowManager.shared.show(snapToMail: true)
+                    HUDWindowManager.shared.show(snapToMail: AppSettings.shared.autoSnapToMailWindow)
                 }
             }
         }
@@ -108,7 +108,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         localEventMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
             if event.modifierFlags.contains(.option) && event.charactersIgnoringModifiers?.lowercased() == "t" {
                 Task { @MainActor in
-                    HUDWindowManager.shared.show(snapToMail: true)
+                    HUDWindowManager.shared.show(snapToMail: AppSettings.shared.autoSnapToMailWindow)
                 }
                 return nil
             }

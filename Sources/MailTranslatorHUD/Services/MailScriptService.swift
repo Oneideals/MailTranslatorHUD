@@ -32,44 +32,37 @@ public final class MailScriptService {
         return apps.contains { !$0.isTerminated }
     }
 
-    /// 获取 Mail.app 当前真实可见窗口的 Bounds (基于 macOS 屏幕坐标系: 左下角为原点)
-    public func getMailWindowFrame() -> CGRect? {
-        guard isMailRunning() else { return nil }
+    /// 只识别阅读 viewer 的窗口，排除撰写窗口与最小化窗口；不读取邮件正文。
+    static let readingWindowScript = """
+    tell application "Mail"
+        repeat with viewer in message viewers
+            try
+                set readingWindow to window of viewer
+                if (visible of readingWindow) and not (miniaturized of readingWindow) then
+                    set winBounds to bounds of readingWindow
+                    return (item 1 of winBounds as string) & "," & (item 2 of winBounds as string) & "," & (item 3 of winBounds as string) & "," & (item 4 of winBounds as string)
+                end if
+            end try
+        end repeat
+        return "ERROR:NO_WINDOW"
+    end tell
+    """
 
-        let script = """
-        tell application "Mail"
-            set visWins to (windows whose visible is true)
-            if (count of visWins) > 0 then
-                set winBounds to bounds of (item 1 of visWins)
-                return (item 1 of winBounds as string) & "," & (item 2 of winBounds as string) & "," & (item 3 of winBounds as string) & "," & (item 4 of winBounds as string)
-            else
-                return "ERROR:NO_WINDOW"
-            end if
-        end tell
-        """
+    public func getMailWindowFrame(primaryScreenHeight: CGFloat? = nil) -> CGRect? {
+        guard isMailRunning(), let output = runAppleScript(Self.readingWindowScript) else { return nil }
+        return Self.readingWindowFrame(from: output,
+            primaryScreenHeight: primaryScreenHeight ?? NSScreen.screens.first?.frame.height ?? 1080)
+    }
 
-        guard let output = runAppleScript(script), !output.contains("ERROR") else {
-            return nil
-        }
-
-        let parts = output.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ",").map { Double($0.trimmingCharacters(in: .whitespaces)) ?? 0 }
-        guard parts.count == 4 else { return nil }
-
-        // AppleScript bounds 格式为 {left, top, right, bottom} (以主屏幕左上角为原点)
-        let left = parts[0]
-        let top = parts[1]
-        let right = parts[2]
-        let bottom = parts[3]
-        let width = right - left
-        let height = bottom - top
-
-        guard width > 80, height > 80 else { return nil }
-
-        // 转换为标准 Cocoa 坐标系 (以 Primary Screen 的左下角为全局 (0,0))
-        let primaryHeight = NSScreen.screens.first?.frame.height ?? 1080
-        let cocoaY = primaryHeight - bottom
-
-        return CGRect(x: left, y: cocoaY, width: width, height: height)
+    static func readingWindowFrame(from output: String, primaryScreenHeight: CGFloat) -> CGRect? {
+        let values = output.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ",", omittingEmptySubsequences: false)
+        guard values.count == 4 else { return nil }
+        let numbers = values.compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
+        guard numbers.count == 4, numbers.allSatisfy(\.isFinite), primaryScreenHeight.isFinite else { return nil }
+        let width = numbers[2] - numbers[0], height = numbers[3] - numbers[1]
+        let y = Double(primaryScreenHeight) - numbers[3]
+        guard width.isFinite, height.isFinite, y.isFinite, width > 80, height > 80 else { return nil }
+        return CGRect(x: numbers[0], y: y, width: width, height: height)
     }
 
     /// 轻量获取当前选中的邮件唯一标识（耗时仅数毫秒，用于侦测用户在 Mail 中是否切换了选中邮件）
@@ -199,8 +192,71 @@ public final class MailScriptService {
         )
     }
 
+    /// 仅用户开启预翻译后调用。只读取当前 viewer 可见列表的后续两封，不改变选择/已读状态。
+    /// 不扫描全邮箱；锚点不在前 200 个可见引用中时放弃预翻译。
+    public func fetchNearbyMail(after mailId: String, limit: Int = 2) throws -> [EmailMessage] {
+        guard isMailRunning(), let numericID = Int(mailId), numericID > 0 else { return [] }
+        let limit = min(2, max(0, limit))
+        guard limit > 0 else { return [] }
+        let field = "MTF-" + UUID().uuidString
+        let record = "MTR-" + UUID().uuidString
+        let script = """
+        with timeout of 5 seconds
+            tell application "Mail"
+                repeat with mv in message viewers
+                    try
+                        set chosen to selected messages of mv
+                        if (count of chosen) > 0 and (id of item 1 of chosen) is \(numericID) then
+                            set shown to visible messages of mv
+                            set scanCount to count of shown
+                            if scanCount > 200 then set scanCount to 200
+                            set anchor to 0
+                            repeat with i from 1 to scanCount
+                                if (id of item i of shown) is \(numericID) then
+                                    set anchor to i
+                                    exit repeat
+                                end if
+                            end repeat
+                            if anchor is 0 then return ""
+                            set resultText to ""
+                            set lastIndex to anchor + \(limit)
+                            if lastIndex > (count of shown) then set lastIndex to count of shown
+                            if lastIndex > anchor then
+                                repeat with j from (anchor + 1) to lastIndex
+                                    set msg to item j of shown
+                                    set resultText to resultText & ((id of msg) as string) & "\(field)" & (subject of msg) & "\(field)" & (sender of msg) & "\(field)" & ((date received of msg) as string) & "\(field)" & (content of msg) & "\(record)"
+                                end repeat
+                            end if
+                            return resultText
+                        end if
+                    end try
+                end repeat
+                return ""
+            end tell
+        end timeout
+        """
+        guard let output = runAppleScript(script) else { return [] }
+        return output.components(separatedBy: record).prefix(limit).compactMap { raw in
+            let parts = raw.components(separatedBy: field)
+            guard parts.count >= 5, !parts[0].isEmpty else { return nil }
+            return EmailMessage(id: parts[0], subject: parts[1], sender: parts[2], date: parts[3],
+                                rawContent: parts[4...].joined(separator: field))
+        }
+    }
+
     /// 在 Mail.app 中针对当前选中的邮件打开回复窗口并填入草稿
-    public func createReplyInMail(replyBody: String) -> Bool {
+    public func createReplyInMail(replyBody: String, expectedMailId: String? = nil) -> Bool {
+        guard let script = Self.replyScript(replyBody: replyBody, expectedMailId: expectedMailId),
+              let output = runAppleScript(script) else { return false }
+        return output == "OK"
+    }
+
+    static func replyScript(replyBody: String, expectedMailId: String?) -> String? {
+        let selectionGuard: String
+        if let expectedMailId {
+            guard let numericID = Int(expectedMailId), numericID > 0 else { return nil }
+            selectionGuard = "if ((id of theMsg) as string) is not \"\(numericID)\" then return \"ERROR:SELECTION_CHANGED\""
+        } else { selectionGuard = "" }
         // 对文本进行 AppleScript 安全转义
         let escapedBody = replyBody
             .replacingOccurrences(of: "\\", with: "\\\\")
@@ -229,6 +285,7 @@ public final class MailScriptService {
             end if
             
             if theMsg is not missing value then
+                \(selectionGuard)
                 set replyMsg to reply theMsg with opening window
                 set content of replyMsg to "\(escapedBody)" & return & return & (content of replyMsg)
                 activate
@@ -239,8 +296,7 @@ public final class MailScriptService {
         end tell
         """
 
-        guard let output = runAppleScript(script) else { return false }
-        return output.contains("OK")
+        return script
     }
 
     // MARK: - 内部 AppleScript 执行封装
@@ -266,14 +322,18 @@ public final class MailScriptService {
         process.arguments = ["-e", source]
 
         let pipe = Pipe()
+        let errors = Pipe()
         process.standardOutput = pipe
-        process.standardError = Pipe()
+        process.standardError = errors
+        // Drain both pipes while the process runs. Waiting first deadlocks on large mail bodies.
+        errors.fileHandleForReading.readabilityHandler = { handle in _ = handle.availableData }
+        defer { errors.fileHandleForReading.readabilityHandler = nil }
 
         do {
             try process.run()
-            process.waitUntilExit()
-
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            guard process.terminationStatus == 0 else { return nil }
             let output = String(data: data, encoding: .utf8)
             return output?.trimmingCharacters(in: .whitespacesAndNewlines)
         } catch {

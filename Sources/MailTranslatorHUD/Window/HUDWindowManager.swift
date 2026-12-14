@@ -3,37 +3,41 @@ import SwiftUI
 
 @MainActor
 public final class HUDWindowManager {
-    public static let shared = HUDWindowManager()
-
+    public static let shared = HUDWindowManager(settings: .shared)
     private var panel: NSPanel?
-    private var isVisible: Bool = false
+    private let settings: AppSettings
+    private let providedContent: AnyView?
+    private let onUserDismiss: @MainActor () -> Void
+    private var closeObserver: NSObjectProtocol?
+    public private(set) var isHUDVisible = false
+    public private(set) var isSettingsPresented = false
 
-    public var isHUDVisible: Bool { isVisible }
+    init(settings: AppSettings, contentView: AnyView? = nil, onUserDismiss: (@MainActor () -> Void)? = nil) {
+        self.settings = settings
+        self.providedContent = contentView
+        self.onUserDismiss = onUserDismiss ?? {
+            if contentView == nil { MailWatcherService.shared.notifyUserDismissedHUD() }
+        }
+    }
 
-    private init() {}
+    deinit {
+        if let closeObserver { NotificationCenter.default.removeObserver(closeObserver) }
+    }
 
-    private var isProgrammaticClosing: Bool = false
+    var windowForTesting: NSPanel? { panel }
+    public var isCompanionFocused: Bool {
+        guard isHUDVisible, let panel else { return false }
+        return panel.isKeyWindow || panel.attachedSheet?.isKeyWindow == true
+            || (NSApp.isActive && NSApp.keyWindow === panel)
+    }
 
     public func setupWindow() {
-        if panel != nil { return }
-
-        let styleMask: NSWindow.StyleMask = [
-            .titled,
-            .closable,
-            .resizable,
-            .fullSizeContentView,
-            .nonactivatingPanel
-        ]
-
-        let newPanel = NSPanel(
-            contentRect: NSRect(x: 100, y: 100, width: 440, height: 680),
-            styleMask: styleMask,
-            backing: .buffered,
-            defer: false
-        )
-
-        newPanel.isFloatingPanel = true
-        newPanel.level = .floating
+        guard panel == nil else { return }
+        let newPanel = NSPanel(contentRect: NSRect(x: 100, y: 100, width: 440, height: 680),
+            styleMask: [.titled, .closable, .resizable, .fullSizeContentView, .nonactivatingPanel],
+            backing: .buffered, defer: false)
+        newPanel.isReleasedWhenClosed = false
+        newPanel.hidesOnDeactivate = false
         newPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         newPanel.titleVisibility = .hidden
         newPanel.titlebarAppearsTransparent = true
@@ -41,80 +45,72 @@ public final class HUDWindowManager {
         newPanel.isOpaque = false
         newPanel.backgroundColor = .clear
         newPanel.hasShadow = true
-
-        NotificationCenter.default.addObserver(
-            forName: NSWindow.willCloseNotification,
-            object: newPanel,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self = self else { return }
-                self.isVisible = false
-                // 如果不是内部联动代码触发的关闭，说明是用户手动点击红叉或快捷键关闭浮窗
-                if !self.isProgrammaticClosing {
-                    MailWatcherService.shared.notifyUserDismissedHUD()
+        closeObserver = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification,
+            object: newPanel, queue: .main) { [weak self] _ in
+                // Native red close button and custom close button must preserve the same user intent.
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.isHUDVisible = false
+                    self.onUserDismiss()
+                    NotificationCenter.default.post(name: .hudVisibilityDidChange, object: false)
                 }
             }
-        }
-
-        let contentView = HUDContentView()
-        newPanel.contentView = NSHostingView(rootView: contentView)
-
-        self.panel = newPanel
+        newPanel.contentView = NSHostingView(rootView: providedContent ?? AnyView(HUDContentView()))
+        panel = newPanel
+        applyWindowPreferences()
     }
 
-    /// 显示并贴边吸附至 Mail 窗口
-    public func show(snapToMail: Bool = true) {
+    public func applyWindowPreferences() {
+        panel?.isFloatingPanel = settings.keepWindowOnTop
+        panel?.level = settings.keepWindowOnTop ? .floating : .normal
+    }
+
+    public func setSettingsPresented(_ presented: Bool) {
+        guard isSettingsPresented != presented else { return }
+        isSettingsPresented = presented
+        if providedContent == nil { MailWatcherService.shared.evaluateState() }
+    }
+
+    /// Automatic shows do not steal keyboard focus; explicit shows synchronize the selected mail once.
+    public func show(snapToMail: Bool = true, mailFrame: CGRect? = nil, isUserInitiated: Bool = true) {
         setupWindow()
-        guard let panel = self.panel else { return }
-
-        var targetFrame: NSRect
-        if snapToMail {
-            let mailFrame = MailScriptService.shared.getMailWindowFrame()
-            targetFrame = WindowPlacementService.shared.calculateHUDFrame(mailFrame: mailFrame)
-        } else {
-            targetFrame = panel.frame
+        guard let panel else { return }
+        applyWindowPreferences()
+        if !isSettingsPresented && snapToMail {
+            // Automatic caller passes its off-main reading-window result, avoiding a second Apple Event.
+            let frame = mailFrame ?? (providedContent == nil ? MailWatcherService.shared.lastKnownReadingWindowFrame : nil)
+            panel.setFrame(WindowPlacementService.shared.calculateHUDFrame(mailFrame: frame), display: true, animate: false)
         }
-
-        // 使用 animate: false 实现零延迟干脆利落的同步对齐弹出，杜绝迟滞拉伸感
-        panel.setFrame(targetFrame, display: true, animate: false)
         panel.orderFrontRegardless()
-        panel.makeKey()
-        isVisible = true
-
-        // 浮窗被主动呈现，重置手动隐藏状态
-        MailWatcherService.shared.notifyHUDShown()
+        if isUserInitiated && !isSettingsPresented { panel.makeKey() }
+        isHUDVisible = true
+        NotificationCenter.default.post(name: .hudVisibilityDidChange, object: true)
+        if isUserInitiated && providedContent == nil {
+            MailWatcherService.shared.notifyHUDShown()
+            MailWatcherService.shared.requestSelectionSynchronization()
+        }
     }
 
-    /// 当 Mail 窗口移动或尺寸变化时，实时同步浮窗位置与高度（不闪烁、不重新弹起）
     public func updateFrameIfNeeded(mailFrame: CGRect) {
-        guard isVisible, let panel = self.panel else { return }
-        let targetFrame = WindowPlacementService.shared.calculateHUDFrame(mailFrame: mailFrame)
-        if abs(panel.frame.origin.x - targetFrame.origin.x) > 2 ||
-           abs(panel.frame.origin.y - targetFrame.origin.y) > 2 ||
-           abs(panel.frame.height - targetFrame.height) > 2 {
-            panel.setFrame(targetFrame, display: true, animate: false)
+        guard isHUDVisible, !isSettingsPresented, let panel else { return }
+        let target = WindowPlacementService.shared.calculateHUDFrame(mailFrame: mailFrame)
+        if abs(panel.frame.origin.x - target.origin.x) > 2 || abs(panel.frame.origin.y - target.origin.y) > 2
+            || abs(panel.frame.height - target.height) > 2 {
+            panel.setFrame(target, display: true, animate: false)
         }
     }
 
-    /// 隐藏 HUD
+    /// System hides preserve the result and user-dismissal state; explicit hides suppress later auto-shows.
     public func hide(isUserInitiated: Bool = false) {
-        if isUserInitiated {
-            MailWatcherService.shared.notifyUserDismissedHUD()
-        }
-
-        isProgrammaticClosing = true
+        if isSettingsPresented { return }
+        if isUserInitiated { onUserDismiss() }
         panel?.orderOut(nil)
-        isVisible = false
-        isProgrammaticClosing = false
+        isHUDVisible = false
+        NotificationCenter.default.post(name: .hudVisibilityDidChange, object: false)
     }
 
-    /// 切换显示状态
     public func toggle() {
-        if isVisible {
-            hide(isUserInitiated: true)
-        } else {
-            show(snapToMail: AppSettings.shared.autoSnapToMailWindow)
-        }
+        if isHUDVisible { hide(isUserInitiated: true) }
+        else { show(snapToMail: settings.autoSnapToMailWindow) }
     }
 }

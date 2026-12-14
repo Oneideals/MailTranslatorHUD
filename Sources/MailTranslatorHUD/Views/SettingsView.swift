@@ -47,12 +47,14 @@ struct SettingsView: View {
                                     Text("已检测到本地工具: \(detected)")
                                         .font(.system(size: 11))
                                         .foregroundColor(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
                                 } else {
                                     Image(systemName: "exclamationmark.triangle.fill")
                                         .foregroundColor(.orange)
                                     Text("未在常见目录检测到 agy，请手动填写路径")
                                         .font(.system(size: 11))
                                         .foregroundColor(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
                                 }
                             }
                             .padding(.vertical, 2)
@@ -83,6 +85,7 @@ struct SettingsView: View {
                             Text("💡 经由本机 Google Antigravity ACP 常驻进程驱动，免配置 API Key，完全继承本地已登录会话。")
                                 .font(.system(size: 11))
                                 .foregroundColor(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                     } else if settings.provider.requiresAPIKey {
                         TextField("API 端点 (Base URL):", text: $settings.apiEndpoint)
@@ -97,10 +100,41 @@ struct SettingsView: View {
                         Text("💡 由 macOS 内置翻译在设备上离线完成，无需 API Key。若目标语言包未安装，系统会提示下载。")
                             .font(.system(size: 11))
                             .foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     } else {
                         Text("💡 演示模式内置模拟翻译与要点提取，无需任何网络请求或 API Key。")
                             .font(.system(size: 11))
                             .foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
+                if settings.provider.requiresAPIKey || settings.provider == .appleSystem {
+                    Section("翻译性能") {
+                        Picker("最大并发请求", selection: $settings.maxConcurrentRequests) {
+                            Text("1（适合严格限流接口）").tag(1)
+                            Text("2（默认）").tag(2)
+                            Text("3").tag(3)
+                            Text("4").tag(4)
+                        }
+                        Picker("流式输出", selection: $settings.streamingMode) {
+                            ForEach(TranslationStreamingMode.allCases) { mode in Text(mode.rawValue).tag(mode) }
+                        }
+                        Toggle("首屏优先（前 2 段独立请求）", isOn: $settings.prioritizeFirstScreen)
+                        Toggle("复用已翻译段落", isOn: $settings.useParagraphCache)
+                        Toggle("后台预翻译相邻邮件", isOn: $settings.prefetchNearbyMail)
+                            .disabled(!settings.provider.requiresAPIKey)
+                        if settings.prefetchNearbyMail {
+                            Stepper("每日最多预翻译 \(settings.prefetchDailyLimit) 封", value: $settings.prefetchDailyLimit, in: 1...50)
+                        }
+                        Text("后台预翻译默认关闭。开启后会读取当前可见列表中后续最多 2 封尚未打开的邮件，并将正文发送给所选供应商，可能产生费用；仅在当前正文就绪后运行，切换邮件即取消。")
+                            .font(.system(size: 11))
+                            .foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text("自动检测 SSE / JSON 模式，不兼容时回退；遇到 429 按 Retry-After 等待并暂时降为一路。每批仍最多 6 段；失败批次独立重试，不重翻成功段落。系统翻译回退在线接口时使用并发、流式与段落缓存设置；后台预翻译仅在直接选择在线供应商时生效。")
+                            .font(.system(size: 11))
+                            .foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
 
@@ -113,14 +147,20 @@ struct SettingsView: View {
                 }
 
                 Section("窗口交互选项") {
-                    Toggle("随「邮件」应用联动启闭", isOn: $settings.autoLinkWithMailApp)
-                    Toggle("自动贴边吸附至 Mail 窗口", isOn: $settings.autoSnapToMailWindow)
+                    Toggle("自动显示与收起", isOn: $settings.autoLinkWithMailApp)
+                    Picker("显示模式", selection: $settings.hudLinkageMode) {
+                        ForEach(HUDLinkageMode.allCases) { mode in Text(mode.displayName).tag(mode) }
+                    }
+                    Toggle("跟随选中邮件", isOn: $settings.followSelectedMail)
+                    Toggle("自动贴边吸附至 Mail 阅读窗口", isOn: $settings.autoSnapToMailWindow)
                     Toggle("悬浮窗保持最前 (Always on Top)", isOn: $settings.keepWindowOnTop)
+                        .onChange(of: settings.keepWindowOnTop) { _, _ in HUDWindowManager.shared.applyWindowPreferences() }
 
                     if settings.autoLinkWithMailApp {
-                        Text("💡 打开或切换至「邮件」应用时浮窗自动弹出并吸附；退出或关闭邮件窗口时浮窗自动收起。")
+                        Text("💡 阅读伴随：Mail 在前台或正在操作浮窗时显示，切到其他应用时收起；固定显示：阅读窗口可用时保留浮窗。撰写、最小化和隐藏窗口不触发自动显示。手动关闭后保持关闭，菜单栏或 ⌥+T 可重新打开并同步当前邮件。设置打开时暂停自动隐藏、贴边和选中邮件更新。")
                             .font(.system(size: 11))
                             .foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
 
@@ -133,6 +173,7 @@ struct SettingsView: View {
                                 Text(cacheUsageText)
                                     .font(.system(size: 11))
                                     .foregroundColor(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
 
                             Spacer()
@@ -158,6 +199,7 @@ struct SettingsView: View {
                         Text("💡 已翻译的邮件保存在本机 ~/Library/Caches，二次点击 0ms 秒开且不消耗 API Token。只有点击右上角「刷新」才会重新翻译并覆盖。")
                             .font(.system(size: 11))
                             .foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
 
@@ -173,6 +215,9 @@ struct SettingsView: View {
                     }
                 }
             }
+            // macOS 默认列式 Form 不滚动；分组样式内置滚动，标题和连接测试区保持在外。
+            .formStyle(.grouped)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             if let testStatus = testStatus {
                 Text(testStatus)
@@ -226,7 +271,9 @@ struct SettingsView: View {
 
     private func updateCacheUsage() {
         Task {
-            let usage = MailCacheService.shared.formattedDiskUsage()
+            let usage = await Task.detached(priority: .utility) {
+                MailCacheService.shared.formattedDiskUsage()
+            }.value
             await MainActor.run {
                 self.cacheUsageText = usage
             }
@@ -236,7 +283,7 @@ struct SettingsView: View {
     private func clearCache() {
         isClearingCache = true
         Task {
-            MailCacheService.shared.clearAll()
+            await Task.detached(priority: .utility) { MailCacheService.shared.clearAll() }.value
             try? await Task.sleep(nanoseconds: 300_000_000)
             await MainActor.run {
                 self.isClearingCache = false
@@ -255,22 +302,25 @@ struct SettingsView: View {
         isTesting = true
         testStatus = "正在测试连接..."
         let config = settings.toConfig()
-        let targetLang = settings.targetLanguage
 
         Task {
-            let dummyMessage = EmailMessage(
-                subject: "Test Subject",
-                sender: "test@example.com",
-                date: "Today",
-                rawContent: "Hello world, this is a test email message.",
-                paragraphs: [EmailParagraph(original: "Hello world, this is a test email message.")]
-            )
             do {
-                _ = try await TranslationService.shared.translateEmail(
-                    message: dummyMessage,
-                    targetLang: targetLang,
-                    config: config
-                )
+                // Body translation deliberately degrades failures to a visible original-text result.
+                // A connection test must instead propagate authentication/network errors, skip caches
+                // and never report a mock fallback as successful authentication.
+                if config.provider.requiresAPIKey {
+                    _ = try await LLMClient(config: config).chat(
+                        messages: [ChatMessage(role: "user", content: "Reply with OK.")],
+                        responseFormatJSON: false, timeout: 30
+                    )
+                } else if config.provider == .agyCLI {
+                    _ = try await TranslationService.shared.executeAGyCommand(
+                        prompt: "Reply with OK. Do not use any tools.", model: config.modelName,
+                        customExecutable: config.agyPath
+                    )
+                } else {
+                    throw LLMError.emptyContent
+                }
                 await MainActor.run {
                     testStatus = "✅ 连接成功！API 返回正常"
                     isTesting = false

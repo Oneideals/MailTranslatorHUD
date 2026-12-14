@@ -43,6 +43,7 @@ public enum TranslationOutcome: Sendable, Equatable {
     case translated
     /// 整封降级为原文：这一封一个字都没翻，`notice` 是要摆到界面上的那句话
     case degradedToOriginal(notice: String)
+    case partiallyTranslated(failedCount: Int, notice: String)
 
     /// 降级时给用户看的那句话
     ///
@@ -51,14 +52,18 @@ public enum TranslationOutcome: Sendable, Equatable {
     public static let degradedToOriginalNotice = "翻译失败，已显示原文 · 点击重新翻译"
 
     public var isDegraded: Bool {
-        if case .degradedToOriginal = self { return true }
-        return false
+        switch self {
+        case .translated: return false
+        case .degradedToOriginal, .partiallyTranslated: return true
+        }
     }
 
     /// 非降级时为 nil
     public var notice: String? {
-        if case .degradedToOriginal(let notice) = self { return notice }
-        return nil
+        switch self {
+        case .translated: return nil
+        case .degradedToOriginal(let notice), .partiallyTranslated(_, let notice): return notice
+        }
     }
 }
 
@@ -136,8 +141,18 @@ public final class TranslationService: Sendable {
     public static let shared = TranslationService()
 
     private let customSession: URLSession
+    private let dataTask: LLMClient.DataTask?
+    private let streamTask: LLMClient.StreamTask?
+    private let runtime: ProviderRuntime
+    private let paragraphCache: ParagraphTranslationCache
 
-    private init() {
+    /// 网络注入仅用于离线测试；默认沿用 URLSession 的常驻连接池。
+    public init(dataTask: LLMClient.DataTask? = nil, streamTask: LLMClient.StreamTask? = nil,
+                runtime: ProviderRuntime = .shared, paragraphCache: ParagraphTranslationCache = .shared) {
+        self.dataTask = dataTask
+        self.streamTask = streamTask
+        self.runtime = runtime
+        self.paragraphCache = paragraphCache
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 180
         config.timeoutIntervalForResource = 300
@@ -369,13 +384,16 @@ public final class TranslationService: Sendable {
         targetLang: TargetLanguage,
         config: TranslationConfig,
         force: Bool = false,
-        onParagraphChunk: @Sendable @escaping (Int, String) -> Void,
-        onParagraphComplete: @Sendable @escaping (Int, String) -> Void,
-        onProgressUpdate: @Sendable @escaping (Int, Int) -> Void,
-        onSummaryUpdate: @Sendable @escaping (String?, [String], [ReplySuggestion]) -> Void,
-        onEffectiveEngine: @Sendable @escaping (EffectiveTranslationEngine) -> Void = { _ in },
-        onOutcome: @Sendable @escaping (TranslationOutcome) -> Void = { _ in }
+        reuseSuccessfulParagraphs: Bool = false,
+        onParagraphChunk: @Sendable @escaping (Int, String) async -> Void,
+        onParagraphComplete: @Sendable @escaping (Int, String) async -> Void,
+        onProgressUpdate: @Sendable @escaping (Int, Int) async -> Void,
+        onSummaryUpdate: @Sendable @escaping (String?, [String], [ReplySuggestion]) async -> Void,
+        onEffectiveEngine: @Sendable @escaping (EffectiveTranslationEngine) async -> Void = { _ in },
+        onOutcome: @Sendable @escaping (TranslationOutcome) async -> Void = { _ in },
+        onParagraphPreview: @Sendable @escaping (Int, String) async -> Void = { _, _ in }
     ) async throws -> EmailMessage {
+        try Task.checkCancellation()
         // 1. 检查 LRU 内存缓存（0ms 秒开）
         //    键含 provider / 模型指纹：换模型后同一封邮件不会再命中上一模型的旧译文
         let providerFingerprint = TranslationFingerprint(config: config)
@@ -383,7 +401,7 @@ public final class TranslationService: Sendable {
         //    force 时这层拦截也要让开：用户点「重新翻译」就是要重新发请求，
         //    否则一次失败的演示 / 回退译文会被原地重放，看起来像点击没生效。
         if !force, let cached = MailCacheService.shared.get(key: providerCacheKey) {
-            return replayCached(
+            return try await replayCached(
                 cached,
                 onParagraphComplete: onParagraphComplete,
                 onProgressUpdate: onProgressUpdate,
@@ -401,7 +419,7 @@ public final class TranslationService: Sendable {
             engine: engine,
             fingerprint: Self.fingerprint(for: engine, config: config)
         )
-        onEffectiveEngine(effective)
+        await onEffectiveEngine(effective)
         let cacheKey = Self.cacheKey(for: message, targetLang: targetLang, fingerprint: effective.fingerprint)
 
         // 4. 实际引擎与 provider 不一致时（系统翻译不可用 / 没配 Key），再按实际引擎那一格拦一次：
@@ -409,7 +427,7 @@ public final class TranslationService: Sendable {
         if !force,
            effective.fingerprint != providerFingerprint,
            let cached = MailCacheService.shared.get(key: cacheKey) {
-            return replayCached(
+            return try await replayCached(
                 cached,
                 onParagraphComplete: onParagraphComplete,
                 onProgressUpdate: onProgressUpdate,
@@ -426,6 +444,8 @@ public final class TranslationService: Sendable {
                     targetLang: targetLang,
                     config: config,
                     cacheKey: cacheKey,
+                    force: force, reuseSuccessfulParagraphs: reuseSuccessfulParagraphs,
+                    onParagraphPreview: onParagraphPreview,
                     onParagraphChunk: onParagraphChunk,
                     onParagraphComplete: onParagraphComplete,
                     onProgressUpdate: onProgressUpdate,
@@ -461,7 +481,7 @@ public final class TranslationService: Sendable {
                     engine: fallbackEngine,
                     fingerprint: Self.fingerprint(for: fallbackEngine, config: config)
                 )
-                onEffectiveEngine(fallbackEffective)
+                await onEffectiveEngine(fallbackEffective)
                 let fallbackCacheKey = Self.cacheKey(
                     for: message,
                     targetLang: targetLang,
@@ -469,7 +489,7 @@ public final class TranslationService: Sendable {
                 )
                 // force 时连回退那一格也不许重放：这正是「重新翻译后旧回退译文又回来了」的来路。
                 if !force, let cached = MailCacheService.shared.get(key: fallbackCacheKey) {
-                    return replayCached(
+                    return try await replayCached(
                         cached,
                         onParagraphComplete: onParagraphComplete,
                         onProgressUpdate: onProgressUpdate,
@@ -482,6 +502,8 @@ public final class TranslationService: Sendable {
                     targetLang: targetLang,
                     config: Self.requestConfig(for: fallbackEngine, from: config),
                     cacheKey: fallbackCacheKey,
+                    force: force, reuseSuccessfulParagraphs: reuseSuccessfulParagraphs,
+                    onParagraphPreview: onParagraphPreview,
                     onParagraphChunk: onParagraphChunk,
                     onParagraphComplete: onParagraphComplete,
                     onProgressUpdate: onProgressUpdate,
@@ -497,6 +519,8 @@ public final class TranslationService: Sendable {
                 targetLang: targetLang,
                 config: Self.requestConfig(for: engine, from: config),
                 cacheKey: cacheKey,
+                    force: force, reuseSuccessfulParagraphs: reuseSuccessfulParagraphs,
+                    onParagraphPreview: onParagraphPreview,
                 onParagraphChunk: onParagraphChunk,
                 onParagraphComplete: onParagraphComplete,
                 onProgressUpdate: onProgressUpdate,
@@ -528,7 +552,7 @@ public final class TranslationService: Sendable {
         targetLang: TargetLanguage,
         config: TranslationConfig,
         onParagraphUpdate: @Sendable @escaping (Int, String) -> Void,
-        onSummaryUpdate: @Sendable @escaping (String?, [String], [ReplySuggestion]) -> Void
+        onSummaryUpdate: @Sendable @escaping (String?, [String], [ReplySuggestion]) async -> Void
     ) async throws -> EmailMessage {
         try await translateEmailSegmentStreaming(
             message: message,
@@ -613,7 +637,10 @@ public final class TranslationService: Sendable {
             // 从 .appleSystem 回退过来时 config 里的 provider / modelName 仍是系统翻译的，
             // 直接照抄就与大模型自己那一格撞键；显式打上回退标记，两边互不覆盖。
             guard config.provider != .appleSystem else {
-                return TranslationFingerprint(provider: .appleSystem, model: appleFallbackModelMarker)
+                let actual = TranslationFingerprint(config: requestConfig(for: .llm, from: config))
+                return TranslationFingerprint(provider: .appleSystem, model: appleFallbackModelMarker,
+                    promptVersion: actual.promptVersion,
+                    endpoint: [actual.providerRaw, actual.endpoint, actual.model].joined(separator: "\u{1f}"))
             }
             return TranslationFingerprint(config: config)
         }
@@ -647,7 +674,10 @@ public final class TranslationService: Sendable {
                 apiKey: config.apiKey,
                 modelName: profile.model,
                 agyPath: config.agyPath,
-                llmFallback: config.llmFallback
+                llmFallback: config.llmFallback,
+                maxConcurrentRequests: config.maxConcurrentRequests,
+                streamingMode: config.streamingMode, prioritizeFirstScreen: config.prioritizeFirstScreen,
+                useParagraphCache: config.useParagraphCache
             )
         }
     }
@@ -701,13 +731,14 @@ public final class TranslationService: Sendable {
     /// 切块不丢字、不改顺序：`chunks` 拼接回去与入参逐字符一致。
     public static func replayTypewriter(
         _ text: String,
-        onChunk: (String) -> Void
+        onChunk: (String) async -> Void
     ) async throws {
         let plan = TypewriterPlan.make(characterCount: text.count)
         for chunk in plan.chunks(of: text) {
             try Task.checkCancellation()
-            try? await Task.sleep(nanoseconds: plan.delayNanos)
-            onChunk(chunk)
+            try await Task.sleep(nanoseconds: plan.delayNanos)
+            try Task.checkCancellation()
+            await onChunk(chunk)
         }
     }
 
@@ -789,11 +820,13 @@ public final class TranslationService: Sendable {
         targetLang: TargetLanguage,
         config: TranslationConfig,
         cacheKey: String,
-        onParagraphChunk: @Sendable @escaping (Int, String) -> Void,
-        onParagraphComplete: @Sendable @escaping (Int, String) -> Void,
-        onProgressUpdate: @Sendable @escaping (Int, Int) -> Void,
-        onSummaryUpdate: @Sendable @escaping (String?, [String], [ReplySuggestion]) -> Void,
-        onOutcome: @Sendable @escaping (TranslationOutcome) -> Void
+        force: Bool, reuseSuccessfulParagraphs: Bool,
+        onParagraphPreview: @Sendable @escaping (Int, String) async -> Void,
+        onParagraphChunk: @Sendable @escaping (Int, String) async -> Void,
+        onParagraphComplete: @Sendable @escaping (Int, String) async -> Void,
+        onProgressUpdate: @Sendable @escaping (Int, Int) async -> Void,
+        onSummaryUpdate: @Sendable @escaping (String?, [String], [ReplySuggestion]) async -> Void,
+        onOutcome: @Sendable @escaping (TranslationOutcome) async -> Void
     ) async throws -> EmailMessage {
         switch engine {
         case .mock:
@@ -823,6 +856,8 @@ public final class TranslationService: Sendable {
                 targetLang: targetLang,
                 config: config,
                 cacheKey: cacheKey,
+                force: force, reuseSuccessfulParagraphs: reuseSuccessfulParagraphs,
+                onParagraphPreview: onParagraphPreview,
                 onParagraphChunk: onParagraphChunk,
                 onParagraphComplete: onParagraphComplete,
                 onProgressUpdate: onProgressUpdate,
@@ -852,17 +887,22 @@ public final class TranslationService: Sendable {
     /// 缓存命中时按既有顺序回放回调（逐段完成 → 进度 → 摘要），不发起任何网络/系统调用
     private func replayCached(
         _ cached: EmailMessage,
-        onParagraphComplete: @Sendable @escaping (Int, String) -> Void,
-        onProgressUpdate: @Sendable @escaping (Int, Int) -> Void,
-        onSummaryUpdate: @Sendable @escaping (String?, [String], [ReplySuggestion]) -> Void
-    ) -> EmailMessage {
+        onParagraphComplete: @Sendable @escaping (Int, String) async -> Void,
+        onProgressUpdate: @Sendable @escaping (Int, Int) async -> Void,
+        onSummaryUpdate: @Sendable @escaping (String?, [String], [ReplySuggestion]) async -> Void
+    ) async throws -> EmailMessage {
+        try Task.checkCancellation()
         for (index, para) in cached.paragraphs.enumerated() {
+            try Task.checkCancellation()
             if let trans = para.translated {
-                onParagraphComplete(index, trans)
+                await onParagraphComplete(index, trans)
             }
         }
-        onProgressUpdate(cached.paragraphs.count, cached.paragraphs.count)
-        onSummaryUpdate(cached.summary, cached.actionItems, cached.replySuggestions)
+        try Task.checkCancellation()
+        await onProgressUpdate(cached.paragraphs.count, cached.paragraphs.count)
+        try Task.checkCancellation()
+        await onSummaryUpdate(cached.summary, cached.actionItems, cached.replySuggestions)
+        try Task.checkCancellation()
         return cached
     }
 
@@ -874,107 +914,88 @@ public final class TranslationService: Sendable {
         targetLang: TargetLanguage,
         config: TranslationConfig,
         cacheKey: String,
-        onParagraphChunk: @Sendable @escaping (Int, String) -> Void,
-        onParagraphComplete: @Sendable @escaping (Int, String) -> Void,
-        onProgressUpdate: @Sendable @escaping (Int, Int) -> Void,
-        onSummaryUpdate: @Sendable @escaping (String?, [String], [ReplySuggestion]) -> Void,
-        onOutcome: @Sendable @escaping (TranslationOutcome) -> Void
+        force: Bool, reuseSuccessfulParagraphs: Bool,
+        onParagraphPreview: @Sendable @escaping (Int, String) async -> Void,
+        onParagraphChunk: @Sendable @escaping (Int, String) async -> Void,
+        onParagraphComplete: @Sendable @escaping (Int, String) async -> Void,
+        onProgressUpdate: @Sendable @escaping (Int, Int) async -> Void,
+        onSummaryUpdate: @Sendable @escaping (String?, [String], [ReplySuggestion]) async -> Void,
+        onOutcome: @Sendable @escaping (TranslationOutcome) async -> Void
     ) async throws -> EmailMessage {
+        try Task.checkCancellation()
         var updatedMessage = message
         let totalCount = message.paragraphs.count
-
-        // 后台并发启动摘要与建议提炼任务（不阻塞正文出字）
-        let summaryTask = Task { () -> (String?, [String], [ReplySuggestion]) in
-            do {
-                return try await self.requestSummaryAndSuggestions(
-                    message: message,
-                    targetLang: targetLang,
-                    config: config
-                )
-            } catch {
-                return (nil, [], [])
+        let progress = ParagraphProgress()
+        let startedAt = Date()
+        let existing = reuseSuccessfulParagraphs ? message.paragraphs.map {
+            $0.translationError == nil && !$0.isLoading ? $0.translated : nil
+        } : nil
+        let report = try await ProgressiveTranslationPipeline.translate(
+            paragraphs: message.paragraphs.map(\.original), targetLang: targetLang, config: config,
+            client: LLMClient(config: config, dataTask: dataTask, streamTask: streamTask, runtime: runtime),
+            cache: paragraphCache, force: force, existing: existing,
+            onPreview: { index, text in
+                guard !Task.isCancelled else { return }
+                await progress.preview()
+                await onParagraphPreview(index, text)
+            },
+            onComplete: { index, text in
+                guard !Task.isCancelled else { return }
+                await onParagraphComplete(index, text)
+                guard !Task.isCancelled else { return }
+                let completed = await progress.advance()
+                await onProgressUpdate(completed, totalCount)
             }
-        }
-
-        // ⚡️ 核心：段落批量通道 (Batch Pipeline)
-        // 14 段邮件不再发 14 个并发请求，而是每 6 段一批，ceil(14/6)=3 个请求：
-        // 既避开 provider 的并发限流，也把「N 次模型冷启动」压成 3 次。
-        // 批内段号必须一一对应，由 BatchTranslation.alignedTexts 校验；任一批不可用即整体回退原文。
-        let translatedTexts: [String]
-        // 这一次是不是「整封降级为原文」：它决定了要不要发 `onOutcome`，以及能不能落缓存
-        var isDegraded = false
-        do {
-            translatedTexts = try await BatchTranslation.translate(
-                paragraphs: message.paragraphs.map(\.original),
-                targetLang: targetLang,
-                client: LLMClient(config: config)
-            )
-        } catch {
-            // 用户切走邮件不是「批失败」：取消必须原样上抛，由调用方静默结束。
-            // 若把取消也当成失败回退原文，整封邮件会把「原文」当译文写进缓存，
-            // 下次命中缓存就永远不再翻译（译文与原文逐字节相同）。
-            // 注意：URLSession 取消时抛的是 URLError(.cancelled) 而不是 CancellationError，
-            // 所以这里只能靠 Task.isCancelled 判定，不能按错误类型判定。
-            if Task.isCancelled { throw CancellationError() }
-
-            // 与原有逐段 catch 的语义一致：真正拿不到译文的段落回退为原文。
-            // 半译半原文会让双语对照错位，所以整批失败即整封回退。
-            // 但「整封回退」不能默默发生：它必须被报成一种结果，而不是被当成 TranslationSuccess。
-            Self.logDegradedBatch(error, config: config, paragraphCount: totalCount)
-            isDegraded = true
-            translatedTexts = message.paragraphs.map(\.original)
-        }
-
-        // 降级必须在回放**之前**报出去：HUD 的缓存写入就在 `onParagraphComplete` 里，
-        // 晚一步就是「失败已落盘」，而这份「译文」与原文逐字节相同，重开邮件就是 0ms 命中。
-        if isDegraded {
-            onOutcome(.degradedToOriginal(notice: TranslationOutcome.degradedToOriginalNotice))
-        }
-
-        // 展现层：译文已一次性批量就绪，这里只负责按顺序丝滑打字涌现
-        for index in 0..<totalCount {
-            // 回放开始前先看取消：取消后继续回放会把正文一段段推给已经切走的界面，
-            // 并在末尾把“回退的原文”当成译文写进缓存（与系统翻译通道同一条不变量）
-            try Task.checkCancellation()
-            onProgressUpdate(index + 1, totalCount)
-            let transText = index < translatedTexts.count
-                ? translatedTexts[index]
-                : updatedMessage.paragraphs[index].original
-
-            // 按块平滑打字流出（10ms/块，单段最多 150 块 = 1.5 秒）。
-            // 逐字 10ms 时一段 3000 字要打 30 秒，整封长邮件能拖到几分钟；切块后节奏封顶，
-            // 短段落仍逐字涌现。切块不丢字、不改顺序，回放拼接回去与 `transText` 逐字符一致。
-            // 按块平滑打字流出（单段最多 150 块 ≈ 1.5 秒），块粒度可取消。
-            try await Self.replayTypewriter(transText) { chunk in
-                onParagraphChunk(index, chunk)
-            }
-
-            updatedMessage.paragraphs[index].translated = transText
-            updatedMessage.paragraphs[index].isLoading = false
-            onParagraphComplete(index, transText)
-
-            // 每段打完留存 60ms 节奏间隔
-            try? await Task.sleep(nanoseconds: 60_000_000)
-        }
-
-        // 等待后台摘要完成
-        let (summary, actions, suggestions) = await summaryTask.value
-        updatedMessage.summary = summary
-        updatedMessage.actionItems = actions
-        updatedMessage.replySuggestions = suggestions
-        updatedMessage.isSummaryLoading = false
-
-        onSummaryUpdate(summary, actions, suggestions)
-
-        // 途中被取消时同样不落缓存：此时消息里可能就是「回退的原文」，
-        // 一旦持久化，用户重开这封邮件就是 0ms 缓存命中，翻译永远不再发生。
+        )
         try Task.checkCancellation()
-        // 降级时一个字都没翻：这份「译文」与原文逐字节相同，写进缓存就是永远不再翻译。
-        // 写不写缓存是这里唯一能约束的地方 —— 回调已经发出去了，HUD 那边的抑制只能治界面。
-        if !isDegraded {
+        if !report.failedIndices.isEmpty {
+            let outcome: TranslationOutcome = report.failedIndices.count == totalCount
+                ? .degradedToOriginal(notice: TranslationOutcome.degradedToOriginalNotice)
+                : .partiallyTranslated(failedCount: report.failedIndices.count,
+                    notice: "部分翻译失败（\(report.failedIndices.count) 段），失败段已显示原文 · 可重试失败段落")
+            await onOutcome(outcome)
+            for index in report.failedIndices {
+                try Task.checkCancellation()
+                await onParagraphComplete(index, message.paragraphs[index].original)
+                try Task.checkCancellation()
+                let completed = await progress.advance()
+                await onProgressUpdate(completed, totalCount)
+            }
+        }
+        for index in message.paragraphs.indices {
+            updatedMessage.paragraphs[index].translated = report.texts[index] ?? message.paragraphs[index].original
+            updatedMessage.paragraphs[index].isLoading = false
+            updatedMessage.paragraphs[index].translationError = report.texts[index] == nil ? "翻译失败，已显示原文" : nil
+        }
+        updatedMessage.summary = nil
+        updatedMessage.actionItems = []
+        updatedMessage.replySuggestions = []
+        updatedMessage.isSummaryLoading = false
+        try Task.checkCancellation()
+        await onSummaryUpdate(nil, [], [])
+        try Task.checkCancellation()
+        if report.failedIndices.isEmpty {
             MailCacheService.shared.set(key: cacheKey, message: updatedMessage, targetLang: targetLang)
         }
+        let (firstPreview, firstComplete) = await progress.timings()
+        NSLog("[TranslationPerformance] paragraphs=%d concurrency=%d first_preview_ms=%.0f first_complete_ms=%.0f body_ms=%.0f cache_hits=%d failed=%d",
+              totalCount, config.maxConcurrentRequests, firstPreview * 1000, firstComplete * 1000,
+              Date().timeIntervalSince(startedAt) * 1000, report.cacheHits, report.failedIndices.count)
         return updatedMessage
+    }
+
+    private actor ParagraphProgress {
+        private var completed = 0
+        private let startedAt = Date()
+        private var firstPreview: TimeInterval? = nil
+        private var firstComplete: TimeInterval? = nil
+        func preview() { if firstPreview == nil { firstPreview = Date().timeIntervalSince(startedAt) } }
+        func advance() -> Int {
+            if firstComplete == nil { firstComplete = Date().timeIntervalSince(startedAt) }
+            completed += 1
+            return completed
+        }
+        func timings() -> (TimeInterval, TimeInterval) { (firstPreview ?? -0.001, firstComplete ?? -0.001) }
     }
 
     // MARK: - 系统翻译逐段流式流水线执行
@@ -1044,10 +1065,10 @@ public final class TranslationService: Sendable {
         message: EmailMessage,
         targetLang: TargetLanguage,
         cacheKey: String,
-        onParagraphChunk: @Sendable @escaping (Int, String) -> Void,
-        onParagraphComplete: @Sendable @escaping (Int, String) -> Void,
-        onProgressUpdate: @Sendable @escaping (Int, Int) -> Void,
-        onSummaryUpdate: @Sendable @escaping (String?, [String], [ReplySuggestion]) -> Void
+        onParagraphChunk: @Sendable @escaping (Int, String) async -> Void,
+        onParagraphComplete: @Sendable @escaping (Int, String) async -> Void,
+        onProgressUpdate: @Sendable @escaping (Int, Int) async -> Void,
+        onSummaryUpdate: @Sendable @escaping (String?, [String], [ReplySuggestion]) async -> Void
     ) async throws -> EmailMessage {
         var updated = message
         let totalCount = message.paragraphs.count
@@ -1086,7 +1107,7 @@ public final class TranslationService: Sendable {
             // 回放期间同样要能被取消：取消后继续打字机回放，会把译文一段段吐给已经切走的界面，
             // 并在末尾把「半截结果」写进缓存（Task 3 修过同一类问题）。
             try Task.checkCancellation()
-            onProgressUpdate(index + 1, totalCount)
+            await onProgressUpdate(index + 1, totalCount)
             let transText = index < translatedTexts.count
                 ? translatedTexts[index]
                 : updated.paragraphs[index].original
@@ -1094,18 +1115,19 @@ public final class TranslationService: Sendable {
             // 按块平滑打字涌现（单段最多 150 块 ≈ 1.5 秒），块粒度可取消。
             // 与大模型 / 离线通道共用同一份节奏与取消语义（`replayTypewriter`）。
             try await Self.replayTypewriter(transText) { chunk in
-                onParagraphChunk(index, chunk)
+                await onParagraphChunk(index, chunk)
             }
 
             updated.paragraphs[index].translated = transText
             updated.paragraphs[index].isLoading = false
-            onParagraphComplete(index, transText)
+            await onParagraphComplete(index, transText)
 
             try? await Task.sleep(nanoseconds: 60_000_000)
         }
 
         // 摘要回调放在段落之后：与大模型通道的回调顺序保持一致
-        onSummaryUpdate(nil, [], [])
+        try Task.checkCancellation()
+        await onSummaryUpdate(nil, [], [])
 
         // 途中被取消时同样不落缓存（与大模型通道同一条理由：回退的原文不能被持久化）
         try Task.checkCancellation()
@@ -1271,26 +1293,7 @@ public final class TranslationService: Sendable {
         targetLang: TargetLanguage,
         config: TranslationConfig
     ) async throws -> (summary: String?, actionItems: [String], suggestions: [ReplySuggestion]) {
-        var endpoint = config.apiEndpoint.trimmingCharacters(in: .whitespaces)
-        if endpoint.isEmpty {
-            endpoint = config.provider.defaultBaseURL
-        }
-        if endpoint.hasSuffix("/") {
-            endpoint = String(endpoint.dropLast())
-        }
-        if !endpoint.hasSuffix("/chat/completions") {
-            endpoint += "/chat/completions"
-        }
-
-        guard let url = URL(string: endpoint) else {
-            throw URLError(.badURL)
-        }
-
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("Bearer \(config.apiKey)", forHTTPHeaderField: "Authorization")
-        request.timeoutInterval = 45
+        try Task.checkCancellation()
 
         let systemPrompt = """
         你是一个最高级别的邮件沟通分析助理。
@@ -1314,37 +1317,15 @@ public final class TranslationService: Sendable {
         \(message.paragraphs.prefix(6).map { $0.original }.joined(separator: "\n\n"))
         """
 
-        let bodyPayload: [String: Any] = [
-            "model": config.modelName,
-            "messages": [
-                ["role": "system", "content": systemPrompt],
-                ["role": "user", "content": promptContent]
+        let contentString = try await LLMClient(config: config, dataTask: dataTask, runtime: runtime).chat(
+            messages: [
+                ChatMessage(role: "system", content: systemPrompt),
+                ChatMessage(role: "user", content: promptContent)
             ],
-            "temperature": 0.2,
-            "response_format": ["type": "json_object"]
-        ]
-
-        request.httpBody = try JSONSerialization.data(withJSONObject: bodyPayload)
-
-        let (data, response) = try await customSession.data(for: request)
-        guard let httpResponse = response as? HTTPURLResponse, (200...299).contains(httpResponse.statusCode) else {
-            return (nil, [], [])
-        }
-
-        struct FastSummaryResponse: Decodable {
-            struct Choice: Decodable {
-                struct Message: Decodable {
-                    let content: String?
-                }
-                let message: Message
-            }
-            let choices: [Choice]
-        }
-
-        guard let decoded = try? JSONDecoder().decode(FastSummaryResponse.self, from: data),
-              let contentString = decoded.choices.first?.message.content else {
-            return (nil, [], [])
-        }
+            responseFormatJSON: true,
+            timeout: 45
+        )
+        try Task.checkCancellation()
 
         struct ParsedSummary: Decodable {
             let summary: String?
@@ -1375,10 +1356,10 @@ public final class TranslationService: Sendable {
         message: EmailMessage,
         targetLang: TargetLanguage,
         cacheKey: String,
-        onParagraphChunk: @Sendable @escaping (Int, String) -> Void,
-        onParagraphComplete: @Sendable @escaping (Int, String) -> Void,
-        onProgressUpdate: @Sendable @escaping (Int, Int) -> Void,
-        onSummaryUpdate: @Sendable @escaping (String?, [String], [ReplySuggestion]) -> Void
+        onParagraphChunk: @Sendable @escaping (Int, String) async -> Void,
+        onParagraphComplete: @Sendable @escaping (Int, String) async -> Void,
+        onProgressUpdate: @Sendable @escaping (Int, Int) async -> Void,
+        onSummaryUpdate: @Sendable @escaping (String?, [String], [ReplySuggestion]) async -> Void
     ) async throws -> EmailMessage {
         var updated = message
         let totalCount = message.paragraphs.count
@@ -1387,7 +1368,7 @@ public final class TranslationService: Sendable {
             // 与在线通道同一条不变量：回放期间每一块都要能被打断，
             // 否则取消后仍把结果一段段推给已经切走的界面，并在末尾写进缓存。
             try Task.checkCancellation()
-            onProgressUpdate(i + 1, totalCount)
+            await onProgressUpdate(i + 1, totalCount)
             let orig = updated.paragraphs[i].original
             let prefix = "[译文 - \(targetLang.displayName)] "
             let fullTrans = prefix + orig
@@ -1396,12 +1377,12 @@ public final class TranslationService: Sendable {
             // 原本是 12ms/字，一段 3000 字要打 36 秒；而演示模式正是「选了系统翻译但没语言包、
             // 也没配 Key」的落点，长邮件能把浮窗拖住几分钟。
             try await Self.replayTypewriter(fullTrans) { chunk in
-                onParagraphChunk(i, chunk)
+                await onParagraphChunk(i, chunk)
             }
 
             updated.paragraphs[i].translated = fullTrans
             updated.paragraphs[i].isLoading = false
-            onParagraphComplete(i, fullTrans)
+            await onParagraphComplete(i, fullTrans)
             try? await Task.sleep(nanoseconds: 60_000_000)
         }
 
@@ -1426,7 +1407,7 @@ public final class TranslationService: Sendable {
         ]
         updated.isSummaryLoading = false
 
-        onSummaryUpdate(updated.summary, updated.actionItems, updated.replySuggestions)
+        await onSummaryUpdate(updated.summary, updated.actionItems, updated.replySuggestions)
         // 上一步回放里已经逐块看过取消位；这里再确认一次，避免取消后仍把结果写进缓存
         try Task.checkCancellation()
         MailCacheService.shared.set(key: cacheKey, message: updated, targetLang: targetLang)
@@ -1438,10 +1419,10 @@ public final class TranslationService: Sendable {
         targetLang: TargetLanguage,
         config: TranslationConfig,
         cacheKey: String,
-        onParagraphChunk: @Sendable @escaping (Int, String) -> Void,
-        onParagraphComplete: @Sendable @escaping (Int, String) -> Void,
-        onProgressUpdate: @Sendable @escaping (Int, Int) -> Void,
-        onSummaryUpdate: @Sendable @escaping (String?, [String], [ReplySuggestion]) -> Void
+        onParagraphChunk: @Sendable @escaping (Int, String) async -> Void,
+        onParagraphComplete: @Sendable @escaping (Int, String) async -> Void,
+        onProgressUpdate: @Sendable @escaping (Int, Int) async -> Void,
+        onSummaryUpdate: @Sendable @escaping (String?, [String], [ReplySuggestion]) async -> Void
     ) async throws -> EmailMessage {
         var updated = message
         let totalCount = message.paragraphs.count
@@ -1463,41 +1444,24 @@ public final class TranslationService: Sendable {
             customExecutable: config.agyPath.isEmpty ? nil : config.agyPath
         )
 
-        let tagRegex = try NSRegularExpression(pattern: #"\[P(\d+)\]"#)
-        let nsString = rawOutput as NSString
-        let matches = tagRegex.matches(in: rawOutput, options: [], range: NSRange(location: 0, length: nsString.length))
-
-        var parsedParagraphs: [Int: String] = [:]
-        for i in 0..<matches.count {
-            let cur = matches[i]
-            let pNum = Int(nsString.substring(with: cur.range(at: 1))) ?? (i + 1)
-            let pIdx = pNum - 1
-            guard pIdx < totalCount else { continue }
-
-            let endLoc = (i + 1 < matches.count) ? matches[i + 1].range.lowerBound : nsString.length
-            let length = endLoc - cur.range.upperBound
-            if length > 0 {
-                let trans = nsString.substring(with: NSRange(location: cur.range.upperBound, length: length)).trimmingCharacters(in: .whitespacesAndNewlines)
-                parsedParagraphs[pIdx] = trans
-            }
-        }
+        let translatedTexts = try Self.alignedAGyTexts(rawOutput, expectedCount: totalCount)
 
         // 核心：严格一段一段推进，文字一段一段如打字机涌出！
         for i in 0..<totalCount {
             // 回放里每一块都可取消（与演示 / 在线通道同一份语义）
             try Task.checkCancellation()
-            onProgressUpdate(i + 1, totalCount)
-            let transText = parsedParagraphs[i] ?? updated.paragraphs[i].original
+            await onProgressUpdate(i + 1, totalCount)
+            let transText = translatedTexts[i]
 
             // 平滑打字流出：原本是 10ms/字，一段 3000 字要打 30 秒。
             // 切块后节奏封顶 1.5 秒，且取消在块粒度生效。
             try await Self.replayTypewriter(transText) { chunk in
-                onParagraphChunk(i, chunk)
+                await onParagraphChunk(i, chunk)
             }
 
             updated.paragraphs[i].translated = transText
             updated.paragraphs[i].isLoading = false
-            onParagraphComplete(i, transText)
+            await onParagraphComplete(i, transText)
 
             // 每段打完后停顿 80ms，节奏清晰可读
             try? await Task.sleep(nanoseconds: 80_000_000)
@@ -1528,13 +1492,31 @@ public final class TranslationService: Sendable {
                         return ReplySuggestion(tone: tone, text: text)
                     }
                 }
-                onSummaryUpdate(updated.summary, updated.actionItems, updated.replySuggestions)
             }
         }
 
+        updated.isSummaryLoading = false
+        try Task.checkCancellation()
+        await onSummaryUpdate(updated.summary, updated.actionItems, updated.replySuggestions)
         try Task.checkCancellation()
         MailCacheService.shared.set(key: cacheKey, message: updated, targetLang: targetLang)
         return updated
+    }
+
+    /// Reject missing, duplicate, out-of-range or empty AGy paragraphs before callbacks or caching.
+    static func alignedAGyTexts(_ rawOutput: String, expectedCount: Int) throws -> [String] {
+        let regex = try NSRegularExpression(pattern: #"\[P(\d+)\]"#)
+        let text = rawOutput as NSString
+        let matches = regex.matches(in: rawOutput, range: NSRange(location: 0, length: text.length))
+        let items = try matches.enumerated().map { offset, match -> BatchTranslationResponse.Item in
+            guard let number = Int(text.substring(with: match.range(at: 1))), number > 0 else {
+                throw BatchTranslationError.invalidResponseJSON("Invalid AGy paragraph number")
+            }
+            let end = offset + 1 < matches.count ? matches[offset + 1].range.location : text.length
+            let body = text.substring(with: NSRange(location: match.range.upperBound, length: end - match.range.upperBound))
+            return BatchTranslationResponse.Item(index: number - 1, text: body)
+        }
+        return try BatchTranslation.alignedTexts(BatchTranslationResponse(translations: items), expectedCount: expectedCount)
     }
 
     private static func extractJSONString(from rawText: String) -> String {

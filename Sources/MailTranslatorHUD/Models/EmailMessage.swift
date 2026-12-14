@@ -5,12 +5,15 @@ public struct EmailParagraph: Identifiable, Equatable, Codable {
     public var original: String
     public var translated: String?
     public var isLoading: Bool
+    /// 失败段落显示原文占位，但不能被当成完整译文缓存。
+    public var translationError: String?
 
-    public init(id: UUID = UUID(), original: String, translated: String? = nil, isLoading: Bool = false) {
+    public init(id: UUID = UUID(), original: String, translated: String? = nil, isLoading: Bool = false, translationError: String? = nil) {
         self.id = id
         self.original = original
         self.translated = translated
         self.isLoading = isLoading
+        self.translationError = translationError
     }
 }
 
@@ -37,6 +40,11 @@ public struct EmailMessage: Identifiable, Equatable, Codable {
     public var actionItems: [String]
     public var replySuggestions: [ReplySuggestion]
     public var isSummaryLoading: Bool
+
+    /// 摘要可以尚未生成，但未完成的正文不能作为完整译文命中缓存。
+    public var isTranslationComplete: Bool {
+        paragraphs.allSatisfy { !$0.isLoading && $0.translated != nil && $0.translationError == nil }
+    }
 
     public init(
         id: String = UUID().uuidString,
@@ -134,4 +142,5 @@ public enum TranslationStatus: Equatable {
 
 extension Notification.Name {
     public static let mailSelectionDidChange = Notification.Name("MailTranslatorHUD.mailSelectionDidChange")
+    public static let hudVisibilityDidChange = Notification.Name("MailTranslatorHUD.hudVisibilityDidChange")
 }

@@ -11,16 +11,23 @@ public struct TranslationFingerprint: Sendable, Hashable {
     public let model: String
     /// 提示词模板版本号；提示词正文改动时必须同步升版本，旧缓存才会失效
     public let promptVersion: String
+    /// 自定义供应商即使同名模型也不能跨端点命中；不含 API Key。
+    public let endpoint: String
 
-    public init(provider: TranslationProvider, model: String, promptVersion: String = "v1") {
+    public init(provider: TranslationProvider, model: String, promptVersion: String = "v1", endpoint: String = "") {
         self.provider = provider
         self.model = model
         self.promptVersion = promptVersion
+        self.endpoint = endpoint
     }
 
-    /// 直接由当前设置产出的翻译配置构造指纹，供各处缓存键调用点复用
+    /// HTTP 提示词加入上下文，版本升级只失效在线译文，不影响离线缓存。
     public init(config: TranslationConfig) {
-        self.init(provider: config.provider, model: config.modelName)
+        self.init(provider: config.provider, model: config.modelName,
+                  promptVersion: config.provider.requiresAPIKey ? "v2-context" : "v1",
+                  endpoint: config.provider.requiresAPIKey
+                    ? (LLMClient.chatCompletionsURL(from: config.apiEndpoint, provider: config.provider)?.absoluteString ?? config.apiEndpoint)
+                    : "")
     }
 
     /// provider 的稳定字符串形态，仅用于拼装缓存键

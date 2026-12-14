@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 /// 一条 OpenAI 兼容 chat 消息
 public struct ChatMessage: Sendable, Codable {
@@ -17,6 +18,10 @@ public enum LLMError: Error, Equatable {
     case badStatus(Int)
     /// 请求成功但响应里没有可用正文（choices 缺失、content 为 null 或全是空白）
     case emptyContent
+    case streamingUnavailable
+    case invalidStream
+    case incompleteStream
+    case responseTooLarge
 }
 
 /// 无副作用的 OpenAI 兼容 chat/completions 客户端
@@ -25,19 +30,50 @@ public enum LLMError: Error, Equatable {
 /// 网络层通过 `DataTask` 注入 —— 测试与 `BatchTranslation` 都因此不需要真实网络即可覆盖
 /// 「endpoint 拼错」「非 2xx」「返回非 JSON」这些现有代码会静默吞掉的失败路径。
 public struct LLMClient: Sendable {
-    /// 可注入的网络实现：默认走 `URLSession.shared.data(for:)`，测试传闭包即可完全离线
+    /// 可注入的网络实现：默认使用共享连接池，测试传闭包即可完全离线
     public typealias DataTask = @Sendable (URLRequest) async throws -> (Data, URLResponse)
 
     private static let chatCompletionsPath = "/chat/completions"
+    /// 正文/SSE/摘要共享常驻连接池；协议由 URLSession 自动协商。
+    private static let networkSession: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.httpMaximumConnectionsPerHost = 4
+        config.timeoutIntervalForRequest = 60
+        config.timeoutIntervalForResource = 180
+        return URLSession(configuration: config, delegate: TranslationNetworkMetrics(), delegateQueue: nil)
+    }()
 
     private let config: TranslationConfig
-    private let dataTask: DataTask
+    /// 传输方先交付响应头，再逐行等待回调；false 立即结束。无需额外后台 producer Task。
+    public typealias StreamTask = @Sendable (
+        URLRequest,
+        @Sendable (HTTPURLResponse) async throws -> Void,
+        @Sendable (String) async throws -> Bool
+    ) async throws -> Void
 
-    public init(config: TranslationConfig, dataTask: DataTask? = nil) {
+    private let dataTask: DataTask
+    private let streamTask: StreamTask?
+    public let runtime: ProviderRuntime
+    public let providerKey: String
+
+    public init(config: TranslationConfig, dataTask: DataTask? = nil,
+                streamTask: StreamTask? = nil, runtime: ProviderRuntime = .shared) {
         self.config = config
-        self.dataTask = dataTask ?? { request in
-            try await URLSession.shared.data(for: request)
-        }
+        self.runtime = runtime
+        let endpoint = Self.chatCompletionsURL(from: config.apiEndpoint, provider: config.provider)?.absoluteString ?? config.apiEndpoint
+        let identity = [config.provider.rawValue, endpoint, config.modelName, config.apiKey].joined(separator: "\u{1f}")
+        self.providerKey = SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
+        self.dataTask = dataTask ?? { request in try await Self.networkSession.data(for: request) }
+        // 只注入 DataTask 的测试绝不意外访问真实网络。
+        self.streamTask = streamTask ?? (dataTask == nil ? Self.nativeStream : nil)
+    }
+
+    private static let nativeStream: StreamTask = { request, onResponse, onLine in
+        let (bytes, response) = try await Self.networkSession.bytes(for: request)
+        defer { bytes.task.cancel() }
+        guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        try await onResponse(http)
+        try await StreamingLineReader.consume(bytes, onLine: onLine)
     }
 
     // MARK: - 纯函数
@@ -130,8 +166,12 @@ public struct LLMClient: Sendable {
     public func chat(
         messages: [ChatMessage],
         responseFormatJSON: Bool,
-        timeout: TimeInterval
+        timeout: TimeInterval,
+        maxConcurrentRequests: Int? = nil
     ) async throws -> String {
+        try Task.checkCancellation()
+        let capabilities = await runtime.capabilities(for: providerKey)
+        let useJSONMode = responseFormatJSON && capabilities.jsonMode != false
         guard let url = Self.chatCompletionsURL(from: config.apiEndpoint, provider: config.provider) else {
             throw URLError(.badURL)
         }
@@ -147,18 +187,32 @@ public struct LLMClient: Sendable {
             "messages": messages.map { ["role": $0.role, "content": $0.content] },
             "temperature": 0.2
         ]
-        if responseFormatJSON {
+        if useJSONMode {
             body["response_format"] = ["type": "json_object"]
         }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
-        let (data, response) = try await dataTask(request)
-
-        guard let httpResponse = response as? HTTPURLResponse else {
-            throw URLError(.badServerResponse)
-        }
-        guard (200...299).contains(httpResponse.statusCode) else {
-            throw LLMError.badStatus(httpResponse.statusCode)
+        // Summary and compatibility callers share the same permits and rate-limit state as body requests.
+        try await runtime.acquire(for: providerKey, configured: maxConcurrentRequests ?? config.maxConcurrentRequests)
+        let data: Data
+        do {
+            let result = try await dataTask(request)
+            try Task.checkCancellation()
+            guard let http = result.1 as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+            data = result.0
+            try await validateTranslationResponse(http)
+            if data.count > 2_000_000 { throw LLMError.responseTooLarge }
+            await runtime.release(for: providerKey)
+        } catch {
+            await runtime.release(for: providerKey)
+            if Task.isCancelled || error is CancellationError { throw CancellationError() }
+            if useJSONMode, case LLMError.badStatus(let status) = error, [400, 422].contains(status) {
+                await runtime.recordJSONMode(false, for: providerKey)
+                // Release before the format fallback, otherwise a one-permit client deadlocks itself.
+                return try await chat(messages: messages, responseFormatJSON: false, timeout: timeout,
+                                      maxConcurrentRequests: maxConcurrentRequests)
+            }
+            throw error
         }
 
         // `decodeChatContent` 已去空白：解不出正文或正文为空，都当作 emptyContent 报出去，不再静默返回空串
@@ -167,4 +221,131 @@ public struct LLMClient: Sendable {
         }
         return content
     }
+
+    /// 真实业务请求顺带探测能力；400/422 只进行有界格式回退，不掩盖鉴权或限流错误。
+    public func chatForTranslation(
+        messages: [ChatMessage], mode: TranslationStreamingMode,
+        onDelta: @Sendable @escaping (String) async throws -> Void = { _ in }
+    ) async throws -> String {
+        let capabilities = await runtime.capabilities(for: providerKey)
+        var stream = mode != .disabled && capabilities.streaming != false && streamTask != nil
+        if mode == .required {
+            guard streamTask != nil else { throw LLMError.streamingUnavailable }
+            stream = true
+        }
+        var jsonMode = capabilities.jsonMode != false
+        for _ in 0..<3 {
+            try Task.checkCancellation()
+            try await runtime.acquire(for: providerKey, configured: config.maxConcurrentRequests)
+            do {
+                let request = try translationRequest(messages: messages, streaming: stream, jsonMode: jsonMode)
+                if stream, let streamTask {
+                    let accumulator = StreamAccumulator(onDelta: onDelta)
+                    try await streamTask(request, { response in
+                        try await self.validateTranslationResponse(response)
+                        await accumulator.header(response)
+                    }, { line in try await accumulator.receive(line) })
+                    try Task.checkCancellation()
+                    let (content, wasSSE) = try await accumulator.finish()
+                    await runtime.recordStreaming(wasSSE, for: providerKey)
+                    if mode == .required && !wasSSE { throw LLMError.streamingUnavailable }
+                    await runtime.release(for: providerKey)
+                    return content
+                }
+                let (data, response) = try await dataTask(request)
+                try Task.checkCancellation()
+                guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+                try await validateTranslationResponse(http)
+                if data.count > 2_000_000 { throw LLMError.responseTooLarge }
+                guard let content = Self.decodeChatContent(data), !content.isEmpty else { throw LLMError.emptyContent }
+                await runtime.release(for: providerKey)
+                return content
+            } catch {
+                await runtime.release(for: providerKey)
+                if Task.isCancelled || error is CancellationError { throw CancellationError() }
+                let unsupported: Bool
+                if case LLMError.badStatus(let status) = error {
+                    unsupported = [400, 404, 405, 406, 415, 422, 501].contains(status)
+                } else { unsupported = error as? LLMError == .invalidStream }
+                // 400/422 也可能只是 JSON 格式参数不受支持，先去掉它再判断流式能力。
+                if case LLMError.badStatus(let status) = error, [400, 422].contains(status), jsonMode {
+                    jsonMode = false
+                    await runtime.recordJSONMode(false, for: providerKey)
+                    continue
+                }
+                if unsupported && stream && mode == .automatic {
+                    stream = false
+                    await runtime.recordStreaming(false, for: providerKey)
+                    continue
+                }
+                throw error
+            }
+        }
+        throw LLMError.streamingUnavailable
+    }
+
+    private func translationRequest(messages: [ChatMessage], streaming: Bool, jsonMode: Bool) throws -> URLRequest {
+        guard let url = Self.chatCompletionsURL(from: config.apiEndpoint, provider: config.provider) else { throw URLError(.badURL) }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = BatchTranslation.requestTimeout
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(config.apiKey)", forHTTPHeaderField: "Authorization")
+        if streaming { request.setValue("text/event-stream", forHTTPHeaderField: "Accept") }
+        var body: [String: Any] = ["model": config.modelName,
+                                  "messages": messages.map { ["role": $0.role, "content": $0.content] },
+                                  "temperature": 0.2]
+        if streaming { body["stream"] = true }
+        if jsonMode { body["response_format"] = ["type": "json_object"] }
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        return request
+    }
+
+    private func validateTranslationResponse(_ response: HTTPURLResponse) async throws {
+        if response.statusCode == 429 {
+            await runtime.recordRateLimit(for: providerKey, retryAfter: response.value(forHTTPHeaderField: "Retry-After"))
+        }
+        guard (200...299).contains(response.statusCode) else { throw LLMError.badStatus(response.statusCode) }
+    }
+
+    private actor StreamAccumulator {
+        private var decoder = SSEChatDecoder()
+        private var raw = ""
+        private var hasHeader = false
+        private var jsonResponse = false
+        private let onDelta: @Sendable (String) async throws -> Void
+        init(onDelta: @Sendable @escaping (String) async throws -> Void) { self.onDelta = onDelta }
+        func header(_ response: HTTPURLResponse) {
+            hasHeader = true
+            jsonResponse = response.value(forHTTPHeaderField: "Content-Type")?.lowercased().contains("application/json") == true
+        }
+        func receive(_ line: String) async throws -> Bool {
+            try Task.checkCancellation()
+            guard hasHeader else { throw LLMError.invalidStream }
+            if jsonResponse && line.hasPrefix("data:") { jsonResponse = false; raw = "" }
+            // Proxies sometimes omit/mislabel Content-Type while returning a normal chat envelope.
+            if !decoder.receivedEvent && raw.isEmpty && line.trimmingCharacters(in: .whitespaces).hasPrefix("{") {
+                jsonResponse = true
+            }
+            if jsonResponse {
+                raw += line + "\n"
+                if raw.utf8.count > 2_000_000 { throw LLMError.responseTooLarge }
+                return true
+            }
+            if let delta = try decoder.line(line) { try await onDelta(delta) }
+            return !decoder.finished
+        }
+        func finish() async throws -> (String, Bool) {
+            try Task.checkCancellation()
+            guard hasHeader else { throw LLMError.invalidStream }
+            if jsonResponse {
+                guard let content = LLMClient.decodeChatContent(Data(raw.utf8)), !content.isEmpty else { throw LLMError.emptyContent }
+                return (content, false)
+            }
+            if let delta = try decoder.flush() { try await onDelta(delta) }
+            guard decoder.receivedEvent else { throw LLMError.invalidStream }
+            return (try decoder.checkedContent(), true)
+        }
+    }
+
 }

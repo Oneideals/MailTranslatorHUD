@@ -143,11 +143,21 @@ final class TranslationServiceCancellationTests: XCTestCase {
         let key = cacheKey(for: message, config: config)
         defer { MailCacheService.shared.delete(key: key) }
 
-        let task = startTranslation(of: message, config: config)
-        // 非法 endpoint 在毫秒级就失败；逐段出字要 2 段 × (26 字 × 10ms + 60ms) ≈ 640ms，
-        // 所以 30ms 后取消必然落在出字阶段内，不会与批量阶段抢时序
-        try await Task.sleep(nanoseconds: 30_000_000)
-        task.cancel()
+        // 极速路径没有打字等待：不能再用「30ms 后仍在出字」作为前提。
+        // 首段回调里取消当前父任务，确定性覆盖「已展示一段、尚未落整封缓存」。
+        let task = Task {
+            try await TranslationService.shared.translateEmailSegmentStreaming(
+                message: message,
+                targetLang: targetLang,
+                config: config,
+                onParagraphChunk: { _, _ in },
+                onParagraphComplete: { index, _ in
+                    if index == 0 { withUnsafeCurrentTask { $0?.cancel() } }
+                },
+                onProgressUpdate: { _, _ in },
+                onSummaryUpdate: { _, _, _ in }
+            )
+        }
 
         do {
             let result = try await task.value

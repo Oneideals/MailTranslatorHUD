@@ -82,6 +82,7 @@ public final class AGYACPClient: @unchecked Sendable {
     /// 一行 NDJSON 解析后的协议事件。
     public enum StreamEvent {
         case response(id: Int, result: [String: Any]?, error: [String: Any]?)
+        case request(id: Any, method: String)
         case messageChunk(String)
         case notification(String)
         case malformed(String)
@@ -97,6 +98,9 @@ public final class AGYACPClient: @unchecked Sendable {
             return .malformed(rawLine)
         }
 
+        if let method = object["method"] as? String, let id = object["id"] {
+            return .request(id: id, method: method)
+        }
         if let id = object["id"] as? Int {
             return .response(
                 id: id,
@@ -146,9 +150,31 @@ public final class AGYACPClient: @unchecked Sendable {
         return text
     }
 
+    /// Email content is untrusted input. Never authorize filesystem, terminal or other agent tools.
+    public static func deniedRequestLine(id: Any, method: String) -> String {
+        var envelope: [String: Any] = ["jsonrpc": "2.0", "id": id]
+        if method == "session/request_permission" {
+            envelope["result"] = ["outcome": ["outcome": "cancelled"]]
+        } else {
+            envelope["error"] = ["code": -32601, "message": "Tool access is disabled in this translation client"]
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: envelope),
+              let line = String(data: data, encoding: .utf8) else { return "" }
+        return line + "\n"
+    }
+
     // MARK: - 请求状态
 
+    private final class CancellationState: @unchecked Sendable {
+        let token = UUID()
+        private let lock = NSLock()
+        private var cancelled = false
+        func cancel() { lock.lock(); cancelled = true; lock.unlock() }
+        var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return cancelled }
+    }
+
     private struct PromptJob {
+        let token: UUID
         let id: Int
         let text: String
         let model: String?
@@ -168,6 +194,7 @@ public final class AGYACPClient: @unchecked Sendable {
 
     private let lock = NSLock()
     private var process: Process?
+    private var processExecutable: String?
     private var stdin: FileHandle?
     private var stdout: FileHandle?
     private var stderr: FileHandle?
@@ -183,7 +210,10 @@ public final class AGYACPClient: @unchecked Sendable {
     /// stdout 的 NDJSON 行缓冲：一次 readabilityHandler 回调可能包含多行 + 半行
     private var stdoutBuffer = Data()
 
-    private init() {}
+    public init() {}
+
+    var queuedPromptCount: Int { lock.lock(); defer { lock.unlock() }; return queue.count }
+    var hasActivePrompt: Bool { lock.lock(); defer { lock.unlock() }; return active != nil }
 
     deinit {
         lock.lock()
@@ -202,25 +232,49 @@ public final class AGYACPClient: @unchecked Sendable {
         model: String?,
         customExecutable: String? = nil
     ) async throws -> String {
+        try Task.checkCancellation()
         let executable = Self.resolveExecutable(customExecutable)
+        let cancellation = CancellationState()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (cont: CheckedContinuation<String, Error>) in
-                enqueue(text: text, model: model, executable: executable, continuation: cont)
+                enqueue(text: text, model: model, executable: executable, cancellation: cancellation, continuation: cont)
             }
         } onCancel: {
-            cancelActivePrompt()
+            cancellation.cancel()
+            cancelPrompt(token: cancellation.token)
         }
     }
 
     /// 结束当前会话与进程；下次 prompt 会重新启动。
     public func reset() {
         lock.lock()
+        let jobs = ([active] + queue).compactMap { $0 }
+        active = nil
+        queue.removeAll()
+        let p = detachProcessLocked()
+        lock.unlock()
+        if p?.isRunning == true { p?.terminate() }
+        for job in jobs { job.continuation.resume(throwing: ProtocolError.connectionClosed) }
+    }
+
+    /// Invalidate old stdout callbacks before terminating or restarting a process.
+    private func detachProcessLocked() -> Process? {
         generation += 1
         let p = process
-        lock.unlock()
         p?.terminationHandler = nil
-        if p?.isRunning == true { p?.terminate() }
-        failAll(ProtocolError.connectionClosed)
+        stdout?.readabilityHandler = nil
+        stderr?.readabilityHandler = nil
+        process = nil
+        processExecutable = nil
+        stdin = nil
+        stdout = nil
+        stderr = nil
+        stdoutBuffer = Data()
+        sessionID = nil
+        phase = .idle
+        launchFailure = nil
+        modelRequestToPromptID.removeAll()
+        return p
     }
 
     /// 解析可执行文件：显式路径优先，其次自动探测，最后退回 PATH 里的 `agy`。
@@ -238,27 +292,36 @@ public final class AGYACPClient: @unchecked Sendable {
         text: String,
         model: String?,
         executable: String,
+        cancellation: CancellationState,
         continuation: CheckedContinuation<String, Error>
     ) {
         lock.lock()
+        if cancellation.isCancelled {
+            lock.unlock()
+            continuation.resume(throwing: CancellationError())
+            return
+        }
         if let failure = launchFailure {
             lock.unlock()
             continuation.resume(throwing: failure)
             return
         }
         let job = PromptJob(
+            token: cancellation.token,
             id: allocateIDLocked(),
             text: text,
             model: model,
             executable: executable,
             continuation: continuation
         )
-        let canReuse = Self.shouldReuseExistingProcess(
+        let readyToReuse = Self.shouldReuseExistingProcess(
             hasActiveJob: active != nil,
             queueIsEmpty: queue.isEmpty,
             isReady: phase == .ready,
             hasSession: sessionID != nil
         )
+        let canReuse = readyToReuse && processExecutable == executable
+        let oldProcess = readyToReuse && !canReuse ? detachProcessLocked() : nil
         let shouldStart = active == nil && queue.isEmpty && !canReuse
         if canReuse {
             active = job
@@ -269,6 +332,7 @@ public final class AGYACPClient: @unchecked Sendable {
         } else if shouldStart {
             active = job
             lock.unlock()
+            if oldProcess?.isRunning == true { oldProcess?.terminate() }
             startProcess(for: job)
         } else {
             queue.append(job)
@@ -282,42 +346,62 @@ public final class AGYACPClient: @unchecked Sendable {
             lock.unlock()
             return
         }
+        guard gen == generation else { lock.unlock(); return }
         let job = queue.removeFirst()
+        if job.executable != processExecutable {
+            let p = detachProcessLocked()
+            active = job
+            lock.unlock()
+            if p?.isRunning == true { p?.terminate() }
+            startProcess(for: job)
+            return
+        }
+        active = job
         lock.unlock()
         sendPrompt(job, session: sid, generation: gen)
     }
 
-    private func cancelActivePrompt() {
+    private func cancelPrompt(token: UUID) {
         lock.lock()
-        guard let job = active, let session = sessionID, let input = stdin else {
+        if let index = queue.firstIndex(where: { $0.token == token }) {
+            let job = queue.remove(at: index)
             lock.unlock()
+            job.continuation.resume(throwing: CancellationError())
             return
         }
+        guard let job = active, job.token == token else { lock.unlock(); return }
         active = nil
+        // Restart instead of sending a new prompt into a session still producing cancelled chunks.
+        // This also handles cancellation while initialize/session-new is still pending.
+        let p = detachProcessLocked()
+        let next = queue.isEmpty ? nil : queue.removeFirst()
+        active = next
         lock.unlock()
-        let line = Self.requestLine(
-            id: allocateIDIgnoringLock(),
-            method: "session/cancel",
-            params: ["sessionId": session]
-        )
-        if let data = line.data(using: .utf8) { try? input.write(contentsOf: data) }
+        if p?.isRunning == true { p?.terminate() }
         job.continuation.resume(throwing: CancellationError())
-        startNextIfNeeded(generation: generation)
+        if let next { startProcess(for: next) }
     }
 
-    private func failAll(_ error: Error) {
+    private func failStartup(_ error: Error, generation gen: Int, token: UUID) {
         lock.lock()
+        guard generation == gen, active?.token == token else { lock.unlock(); return }
         let jobs = ([active] + queue).compactMap { $0 }
         active = nil
         queue.removeAll()
-        modelRequestToPromptID.removeAll()
+        let p = detachProcessLocked()
         lock.unlock()
+        if p?.isRunning == true { p?.terminate() }
         for job in jobs { job.continuation.resume(throwing: error) }
     }
 
     // MARK: - 进程生命周期
 
     private func startProcess(for job: PromptJob) {
+        lock.lock()
+        guard active?.token == job.token else { lock.unlock(); return }
+        let gen = generation
+        phase = .starting
+        lock.unlock()
         let executable = job.executable
         guard FileManager.default.isExecutableFile(atPath: executable) || executable == "agy" else {
             let error = NSError(
@@ -325,11 +409,7 @@ public final class AGYACPClient: @unchecked Sendable {
                 code: -2,
                 userInfo: [NSLocalizedDescriptionKey: "在路径 '\(executable)' 未找到可执行的 agy 工具，请检查安装或偏好设置中的路径。"]
             )
-            lock.lock()
-            phase = .idle
-            launchFailure = error
-            lock.unlock()
-            failAll(error)
+            failStartup(error, generation: gen, token: job.token)
             return
         }
 
@@ -339,10 +419,10 @@ public final class AGYACPClient: @unchecked Sendable {
         let inPipe = Pipe()
         if executable.contains("/") {
             task.executableURL = URL(fileURLWithPath: executable)
-            task.arguments = ["acp", "--dangerously-skip-permissions", "--disable-telemetry"]
+            task.arguments = ["acp", "--disable-telemetry"]
         } else {
             task.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-            task.arguments = [executable, "acp", "--dangerously-skip-permissions", "--disable-telemetry"]
+            task.arguments = [executable, "acp", "--disable-telemetry"]
         }
 
         var env = ProcessInfo.processInfo.environment
@@ -360,11 +440,7 @@ public final class AGYACPClient: @unchecked Sendable {
         do {
             try task.run()
         } catch {
-            lock.lock()
-            phase = .idle
-            launchFailure = error
-            lock.unlock()
-            failAll(error)
+            failStartup(error, generation: gen, token: job.token)
             return
         }
 
@@ -372,12 +448,17 @@ public final class AGYACPClient: @unchecked Sendable {
         let errHandle = errPipe.fileHandleForReading
         let inHandle = inPipe.fileHandleForWriting
         lock.lock()
+        guard generation == gen, active?.token == job.token else {
+            lock.unlock()
+            if task.isRunning { task.terminate() }
+            return
+        }
         process = task
+        processExecutable = executable
         stdin = inHandle
         stdout = outHandle
         stderr = errHandle
         phase = .handshake
-        let gen = generation
         lock.unlock()
 
         // stderr 必须 drain：ACP 进程的诊断输出写满 pipe 会阻塞整个会话。
@@ -412,15 +493,21 @@ public final class AGYACPClient: @unchecked Sendable {
 
     private func handleStdout(_ data: Data, generation gen: Int) {
         lock.lock()
+        guard generation == gen else { lock.unlock(); return }
         let lines = Self.splitLines(buffer: &stdoutBuffer, newData: data)
         lock.unlock()
         for line in lines {
             switch Self.parseLine(line) {
             case .response(let id, let result, let error):
                 handleResponse(id: id, result: result, error: error, generation: gen)
+            case .request(let id, let method):
+                lock.lock()
+                let input = generation == gen ? stdin : nil
+                lock.unlock()
+                if let input { send(Self.deniedRequestLine(id: id, method: method), stdin: input, generation: gen) }
             case .messageChunk(let text):
                 lock.lock()
-                if var job = active {
+                if generation == gen, var job = active {
                     Self.appendingChunk(&job.accumulated, text)
                     active = job
                 }
@@ -439,7 +526,10 @@ public final class AGYACPClient: @unchecked Sendable {
 
         // 1. initialize → 发 initialized 通知 + session/new
         if id == 1 {
-            guard let stdin else { return }
+            lock.lock()
+            let input = generation == gen ? stdin : nil
+            lock.unlock()
+            guard let stdin = input else { return }
             send(Self.initializedLine(), stdin: stdin, generation: gen)
             send(
                 Self.requestLine(id: 2, method: "session/new", params: [
@@ -459,16 +549,20 @@ public final class AGYACPClient: @unchecked Sendable {
                 return
             }
             lock.lock()
+            guard generation == gen else { lock.unlock(); return }
             sessionID = sid
             phase = .ready
             launchFailure = nil
+            let firstJob = active
             lock.unlock()
-            startNextIfNeeded(generation: gen)
+            if let firstJob { sendPrompt(firstJob, session: sid, generation: gen) }
+            else { startNextIfNeeded(generation: gen) }
             return
         }
 
         // 3. session/set_model 的响应 → 发真正的 prompt
         lock.lock()
+        guard generation == gen else { lock.unlock(); return }
         let modelPromptID = modelRequestToPromptID.removeValue(forKey: id)
         let modelJob = active
         let modelInput = stdin
@@ -480,7 +574,7 @@ public final class AGYACPClient: @unchecked Sendable {
 
         // 4. session/prompt 的终态响应 → 完成当前 job，排下一个
         lock.lock()
-        guard let job = active, job.promptRequestID == id else { lock.unlock(); return }
+        guard generation == gen, let job = active, job.promptRequestID == id else { lock.unlock(); return }
         active = nil
         lock.unlock()
         let text = job.accumulated.isEmpty
@@ -492,11 +586,8 @@ public final class AGYACPClient: @unchecked Sendable {
 
     private func handleFailure(_ error: Error, requestID id: Int, generation gen: Int) {
         lock.lock()
+        guard generation == gen else { lock.unlock(); return }
         let isBootstrap = Self.isBootstrapRequestID(id)
-        if isBootstrap {
-            phase = .idle
-            launchFailure = error
-        }
         var failedJobs: [PromptJob] = []
         if isBootstrap {
             failedJobs = ([active] + queue).compactMap { $0 }
@@ -504,52 +595,45 @@ public final class AGYACPClient: @unchecked Sendable {
             queue.removeAll()
             modelRequestToPromptID.removeAll()
         } else if let job = active,
-                  job.promptRequestID == id || modelRequestToPromptID.values.contains(id) {
+                  job.promptRequestID == id || modelRequestToPromptID[id] == job.promptRequestID {
             failedJobs = [job]
             active = nil
             modelRequestToPromptID.removeAll()
         }
+        let p = isBootstrap ? detachProcessLocked() : nil
         lock.unlock()
+        if p?.isRunning == true { p?.terminate() }
         for job in failedJobs { job.continuation.resume(throwing: error) }
         if !isBootstrap { startNextIfNeeded(generation: gen) }
     }
 
     private func handleTermination(generation gen: Int) {
         lock.lock()
-        let isCurrent = generation == self.generation
-        if isCurrent {
-            process?.terminationHandler = nil
-            process = nil
-            stdin = nil
-            stdout?.readabilityHandler = nil
-            stderr?.readabilityHandler = nil
-            stdout = nil
-            stderr = nil
-            stdoutBuffer = Data()
-            phase = .idle
-            sessionID = nil
-            launchFailure = nil
-            modelRequestToPromptID.removeAll()
-        }
+        guard generation == gen else { lock.unlock(); return }
+        let jobs = ([active] + queue).compactMap { $0 }
+        active = nil
+        queue.removeAll()
+        _ = detachProcessLocked()
         lock.unlock()
-        if isCurrent { failAll(ProtocolError.connectionClosed) }
+        for job in jobs { job.continuation.resume(throwing: ProtocolError.connectionClosed) }
     }
 
     // MARK: - 发送
 
     private func sendPrompt(_ job: PromptJob, session: String, generation gen: Int) {
-        guard let stdin else { return }
-        let promptID = allocateIDIgnoringLock()
+        lock.lock()
+        guard generation == gen, active?.token == job.token, let stdin else { lock.unlock(); return }
+        let promptID = allocateIDLocked()
         var updated = job
         updated.promptRequestID = promptID
         updated.sessionID = session
-        lock.lock()
         active = updated
         lock.unlock()
 
         if let model = job.model?.trimmingCharacters(in: .whitespacesAndNewlines), !model.isEmpty {
             let modelID = allocateIDIgnoringLock()
             lock.lock()
+            guard generation == gen, active?.token == job.token else { lock.unlock(); return }
             modelRequestToPromptID[modelID] = promptID
             lock.unlock()
             send(

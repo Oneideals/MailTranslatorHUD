@@ -5,9 +5,14 @@ struct SummaryAndReplyView: View {
     let summary: String?
     let actionItems: [String]
     let replySuggestions: [ReplySuggestion]
+    var mailId: String? = nil
+    var isLoading: Bool = false
+    var errorMessage: String? = nil
+    var onRetry: () -> Void = {}
 
     @State private var copiedTone: String? = nil
     @State private var mailSentTone: String? = nil
+    @State private var replyError: String? = nil
 
     var body: some View {
         ScrollView {
@@ -18,11 +23,19 @@ struct SummaryAndReplyView: View {
                         .font(.system(size: 12, weight: .bold))
                         .foregroundColor(.purple)
 
-                    Text(summary ?? "当前邮件为中文原文，无需翻译。如需提炼摘要与回复建议，可点击右上角「刷新」生成。")
+                    if isLoading {
+                        ProgressView("正在生成摘要与回复建议…")
+                            .controlSize(.small)
+                    }
+                    Text(errorMessage ?? summary ?? "正文就绪后将在此生成摘要；系统离线翻译不提供 AI 摘要。")
                         .font(.system(size: 13))
                         .foregroundColor(.primary)
                         .lineSpacing(3)
                         .textSelection(.enabled)
+                    if errorMessage != nil && !isLoading {
+                        Button("重试摘要", action: onRetry)
+                            .buttonStyle(.bordered)
+                    }
                 }
                 .padding(12)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -67,6 +80,10 @@ struct SummaryAndReplyView: View {
                         RoundedRectangle(cornerRadius: 10)
                             .stroke(Color.blue.opacity(0.15), lineWidth: 1)
                     )
+                }
+
+                if let replyError {
+                    Text(replyError).font(.system(size: 11)).foregroundColor(.orange)
                 }
 
                 // 3. 智能回复建议
@@ -157,12 +174,19 @@ struct SummaryAndReplyView: View {
     }
 
     private func replyDirectlyInMail(_ suggestion: ReplySuggestion) {
-        let success = MailScriptService.shared.createReplyInMail(replyBody: suggestion.text)
+        guard let mailId else {
+            replyError = "无法确认原邮件，请重新抓取邮件后再回复。"
+            return
+        }
+        let success = MailScriptService.shared.createReplyInMail(replyBody: suggestion.text, expectedMailId: mailId)
         if success {
+            replyError = nil
             mailSentTone = suggestion.tone
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
                 if mailSentTone == suggestion.tone { mailSentTone = nil }
             }
+        } else {
+            replyError = "无法打开回复，请确认 Mail 当前选中的邮件与面板一致。"
         }
     }
 }

@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-import MailTranslatorHUD
+@testable import MailTranslatorHUD
 
 /// 钉死 AGy ACP 的协议编解码与旧模型 ID 映射，不依赖本机真的运行 `agy`。
 ///
@@ -182,6 +182,160 @@ final class AGYACPClientTests: XCTestCase {
 
     func testDefaultModelIsCurrentHydrogenID() {
         XCTAssertEqual(TranslationProvider.agyCLI.defaultModel, "gemini-4-hydrogen-high")
+    }
+
+    func testPermissionRequestsAreNotMisroutedAsResponsesAndAreDenied() throws {
+        let line = #"{"jsonrpc":"2.0","id":"permission-1","method":"session/request_permission","params":{}}"#
+        guard case .request(let id, let method) = AGYACPClient.parseLine(line) else {
+            return XCTFail("server requests must not enter the bootstrap response router")
+        }
+        XCTAssertEqual(id as? String, "permission-1")
+        let reply = try Self.jsonObject(from: AGYACPClient.deniedRequestLine(id: id, method: method))
+        let result = try XCTUnwrap(reply["result"] as? [String: Any])
+        let outcome = try XCTUnwrap(result["outcome"] as? [String: String])
+        XCTAssertEqual(outcome["outcome"], "cancelled")
+        let unsupported = try Self.jsonObject(from: AGYACPClient.deniedRequestLine(id: 99, method: "terminal/create"))
+        XCTAssertNotNil(unsupported["error"])
+    }
+
+    func testFakeACPColdStartAndResetBothSendFirstPrompt() async throws {
+        let fixture = try FakeACP(), client = AGYACPClient()
+        defer { client.reset(); fixture.clean() }
+        let first = try await bounded { try await client.prompt("first", model: nil, customExecutable: fixture.executable.path) }
+        XCTAssertEqual(first, "first")
+        client.reset()
+        let second = try await bounded { try await client.prompt("second", model: nil, customExecutable: fixture.executable.path) }
+        XCTAssertEqual(second, "second")
+    }
+
+    func testChangingExecutableDoesNotReusePreviousACPProcess() async throws {
+        let first = try FakeACP(), second = try FakeACP(), client = AGYACPClient()
+        defer { client.reset(); first.clean(); second.clean() }
+        _ = try await bounded { try await client.prompt("first", model: nil, customExecutable: first.executable.path) }
+        _ = try await bounded { try await client.prompt("second", model: nil, customExecutable: second.executable.path) }
+        XCTAssertTrue(second.events.contains("session/prompt:second"))
+        XCTAssertFalse(first.events.contains("session/prompt:second"))
+    }
+
+    func testFakeACPSetModelFailureResolvesPromptInsteadOfHanging() async throws {
+        let fixture = try FakeACP(), client = AGYACPClient()
+        defer { client.reset(); fixture.clean() }
+        do {
+            _ = try await bounded { try await client.prompt("test", model: "bad", customExecutable: fixture.executable.path) }
+            XCTFail("model rejection must be propagated")
+        } catch {
+            XCTAssertEqual(error as? AGYACPClient.ProtocolError, .rpcError(code: -32602, message: "bad model"))
+        }
+        let recovered = try await bounded { try await client.prompt("recovered", model: nil, customExecutable: fixture.executable.path) }
+        XCTAssertEqual(recovered, "recovered")
+    }
+
+    func testFakeACPRejectsToolsWithoutSkipPermissionsFlag() async throws {
+        let fixture = try FakeACP(), client = AGYACPClient()
+        defer { client.reset(); fixture.clean() }
+        let result = try await bounded { try await client.prompt("permission", model: nil, customExecutable: fixture.executable.path) }
+        XCTAssertEqual(result, "denied")
+    }
+
+    func testCancellingQueuedPromptDoesNotCancelActivePrompt() async throws {
+        let fixture = try FakeACP(), client = AGYACPClient()
+        defer { client.reset(); fixture.clean() }
+        let active = Task { try await client.prompt("wait", model: nil, customExecutable: fixture.executable.path) }
+        defer { active.cancel() }
+        try await waitFor { fixture.events.contains("session/prompt:wait") }
+        let queued = Task { try await client.prompt("queued", model: nil, customExecutable: fixture.executable.path) }
+        defer { queued.cancel() }
+        try await waitFor { client.queuedPromptCount == 1 }
+        queued.cancel()
+        do { _ = try await bounded { try await queued.value }; XCTFail("queued request must cancel") }
+        catch { XCTAssertTrue(error is CancellationError) }
+        XCTAssertTrue(client.hasActivePrompt, "cancelling a queued request must not terminate the unrelated active one")
+        active.cancel()
+        do { _ = try await bounded { try await active.value }; XCTFail("active request must cancel") }
+        catch { XCTAssertTrue(error is CancellationError) }
+        XCTAssertFalse(client.hasActivePrompt)
+    }
+
+    func testCancellationDuringHandshakeDoesNotLeakContinuation() async throws {
+        let fixture = try FakeACP(slowBootstrap: true), client = AGYACPClient()
+        defer { client.reset(); fixture.clean() }
+        let task = Task { try await client.prompt("test", model: nil, customExecutable: fixture.executable.path) }
+        defer { task.cancel() }
+        try await waitFor { fixture.events.contains("initialize") }
+        task.cancel()
+        do { _ = try await bounded { try await task.value }; XCTFail("handshake cancellation must return") }
+        catch { XCTAssertTrue(error is CancellationError) }
+        XCTAssertFalse(client.hasActivePrompt)
+    }
+
+    private func waitFor(_ condition: () -> Bool) async throws {
+        let end = Date().addingTimeInterval(3)
+        while !condition(), Date() < end { try await Task.sleep(nanoseconds: 5_000_000) }
+        guard condition() else { throw URLError(.timedOut) }
+    }
+
+    private func bounded(_ operation: @Sendable @escaping () async throws -> String) async throws -> String {
+        try await withThrowingTaskGroup(of: String.self) { group in
+            group.addTask { try await operation() }
+            group.addTask { try await Task.sleep(nanoseconds: 3_000_000_000); throw URLError(.timedOut) }
+            defer { group.cancelAll() }
+            let result = try await group.next()
+            return try XCTUnwrap(result)
+        }
+    }
+
+    /// Local stdio-only test server: no real agy, network, Apple Events, user defaults or caches.
+    private struct FakeACP: Sendable {
+        let directory: URL
+        let executable: URL
+        init(slowBootstrap: Bool = false) throws {
+            directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            executable = directory.appendingPathComponent("fake-acp")
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let script = """
+            #!/usr/bin/python3
+            import json, os, sys
+            if '--dangerously-skip-permissions' in sys.argv:
+                sys.exit(3)
+            directory = os.path.dirname(os.path.realpath(__file__))
+            prompt_id = None
+            def respond(id, result):
+                print(json.dumps({'jsonrpc': '2.0', 'id': id, 'result': result}), flush=True)
+            for line in sys.stdin:
+                msg = json.loads(line)
+                method = msg.get('method', '')
+                params = msg.get('params', {})
+                text = params.get('prompt', [{}])[0].get('text', '')
+                with open(os.path.join(directory, 'events'), 'a') as events:
+                    events.write(method + ':' + text + '\\n')
+                if method == 'initialize':
+                    if not os.path.exists(os.path.join(directory, 'slow')):
+                        respond(msg['id'], {})
+                elif method == 'session/new':
+                    respond(msg['id'], {'sessionId': 'fake-session'})
+                elif method == 'session/set_model':
+                    if params['modelId'] == 'bad':
+                        print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'error': {'code': -32602, 'message': 'bad model'}}), flush=True)
+                    else:
+                        respond(msg['id'], {})
+                elif method == 'session/prompt':
+                    if text == 'permission':
+                        prompt_id = msg['id']
+                        print(json.dumps({'jsonrpc': '2.0', 'id': 'permission-1', 'method': 'session/request_permission', 'params': {}}), flush=True)
+                    elif text != 'wait':
+                        respond(msg['id'], {'text': text, 'stopReason': 'end_turn'})
+                elif msg.get('id') == 'permission-1':
+                    if msg.get('result', {}).get('outcome', {}).get('outcome') == 'cancelled':
+                        respond(prompt_id, {'text': 'denied', 'stopReason': 'end_turn'})
+                    else:
+                        sys.exit(4)
+            """
+            try Data(script.utf8).write(to: executable)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+            if slowBootstrap { try Data().write(to: directory.appendingPathComponent("slow")) }
+        }
+        var events: String { (try? String(contentsOf: directory.appendingPathComponent("events"), encoding: .utf8)) ?? "" }
+        func clean() { try? FileManager.default.removeItem(at: directory) }
     }
 
     // MARK: - Helpers
